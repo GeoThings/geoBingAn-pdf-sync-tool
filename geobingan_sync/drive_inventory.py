@@ -44,13 +44,23 @@ SCOPES = ['https://www.googleapis.com/auth/drive.readonly']
 PDF_INVENTORY_FILE = './state/pdf_inventory.json'
 
 
+#: 沒有任何設定時的硬碟 ID（沿用 upload_pdfs 原本寫死的那一個）。
+FALLBACK_SHARED_DRIVE_ID = '0AIvp1h-6BZ1oUk9PVA'
+
+
 def default_shared_drive_id() -> str:
-    """預設的共享雲端硬碟 ID。沿用 upload_pdfs 原本的 config → 環境變數順序。"""
+    """預設的共享雲端硬碟 ID。順序：config → 環境變數 → 寫死的那一個。
+
+    **空字串要當成「沒設定」**，不是當成答案。原本（upload_pdfs）只接
+    `ImportError`，於是 `.env` 不在時 `config.SHARED_DRIVE_ID` 會是 `''`，
+    一路傳到 Drive API 變成 `driveId=`，換回一個看不出原因的 403
+    （`driveId parameter must be specified...`）。2026-12-14 在 worktree 實際踩到。
+    """
     try:
-        from geobingan_sync.config import SHARED_DRIVE_ID
-        return SHARED_DRIVE_ID
+        from geobingan_sync.config import SHARED_DRIVE_ID as configured
     except ImportError:
-        return os.environ.get('SHARED_DRIVE_ID', '0AIvp1h-6BZ1oUk9PVA')
+        configured = ''
+    return configured or os.environ.get('SHARED_DRIVE_ID') or FALLBACK_SHARED_DRIVE_ID
 
 
 def save_pdf_inventory(all_pdfs: list, path: str = None) -> bool:

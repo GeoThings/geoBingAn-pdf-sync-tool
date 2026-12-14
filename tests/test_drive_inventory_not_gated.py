@@ -84,6 +84,24 @@ class TestTheScannerCannotTouchV2:
         assert upload_pdfs.save_pdf_inventory is drive_inventory.save_pdf_inventory
         assert upload_pdfs.list_all_folders is drive_inventory.list_all_folders
 
+    def test_an_empty_config_value_is_not_an_answer(self, monkeypatch):
+        """🔴 2026-12-14 worktree 實測：`.env` 不在時 config 給的是 `''`。
+
+        原本（upload_pdfs）只接 `ImportError`，於是空字串一路傳到 Drive API 變成
+        `driveId=`，換回一個看不出原因的 403。空字串要當成「沒設定」。
+        """
+        import geobingan_sync.config as config
+        monkeypatch.setattr(config, 'SHARED_DRIVE_ID', '', raising=False)
+        monkeypatch.delenv('SHARED_DRIVE_ID', raising=False)
+        assert drive_inventory.default_shared_drive_id() == \
+            drive_inventory.FALLBACK_SHARED_DRIVE_ID
+
+    def test_the_environment_wins_over_the_fallback(self, monkeypatch):
+        import geobingan_sync.config as config
+        monkeypatch.setattr(config, 'SHARED_DRIVE_ID', '', raising=False)
+        monkeypatch.setenv('SHARED_DRIVE_ID', 'from-env')
+        assert drive_inventory.default_shared_drive_id() == 'from-env'
+
     def test_the_drive_id_is_passed_in_not_read_from_a_global(self):
         """上傳那支會用 `global SHARED_DRIVE_ID` 覆寫成 city 的值。
 
@@ -181,6 +199,21 @@ class TestAStaleListIsNotUsedForTheTrend:
         pdfs, saved = drive_inventory.scan_and_save(shared_drive_id='d')
         assert (pdfs, saved) == ([], False)
         assert 'old' in inv.read_text(encoding='utf-8'), '唯一一份清單被 0 筆蓋掉了'
+
+    def test_a_crashing_scan_is_reported_without_a_traceback(self, monkeypatch, capsys):
+        """Drive 抖一下不該把整輪記成失敗，但也不可以安靜。"""
+        def _boom(*a, **k):
+            raise RuntimeError('drive is sulking')
+
+        monkeypatch.setattr(drive_inventory, 'scan_and_save', _boom)
+        called = []
+        monkeypatch.setattr(weekly_snapshot, 'check_monthly_activity_trend',
+                            lambda **k: called.append(k))
+        rc = refresh_pdf_inventory.main([])
+        out = capsys.readouterr().out
+        assert rc == 1 and called == []
+        assert 'drive is sulking' in out and 'Traceback' not in out
+        assert '雲端硬碟清單' in out, '要指向接手的那盞燈'
 
     def test_the_v2_gate_is_never_consulted(self, monkeypatch):
         """這一步從頭到尾不問 v2 能不能用。問了就有機會被擋。"""

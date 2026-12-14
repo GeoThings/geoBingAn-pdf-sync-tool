@@ -35,7 +35,15 @@ def main(argv=None) -> int:
 
     from geobingan_sync.drive_inventory import scan_and_save
 
-    pdfs, saved = scan_and_save()
+    try:
+        pdfs, saved = scan_and_save()
+    except Exception as e:                                          # noqa: BLE001
+        # 不吐 traceback、也不中止整輪：報告本身已經由步驟 1 進到雲端硬碟了。
+        # 持續失敗由健檢的「雲端硬碟清單」接手（它比對 last_scan 與同步的
+        # last_run），所以這個缺口不是無聲的。
+        print(f"❌ 雲端硬碟掃描失敗: {type(e).__name__}: {e}")
+        print("   清單這輪沒有更新；連續幾輪都這樣，健檢的「雲端硬碟清單」會亮。")
+        return 1
     print(f"✅ 雲端硬碟 PDF 共 {len(pdfs)} 筆")
     if not saved:
         # 清單沒更新就不要拿它算趨勢：舊清單算出來的「下滑」就是 12/07 那則假警報。
