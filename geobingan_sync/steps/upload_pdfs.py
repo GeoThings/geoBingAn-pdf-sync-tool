@@ -39,10 +39,12 @@ try:
         DAYS_AGO,
         MAX_UPLOADS
     )
-    try:
-        from geobingan_sync.config import SHARED_DRIVE_ID
-    except ImportError:
-        SHARED_DRIVE_ID = os.environ.get('SHARED_DRIVE_ID', '0AIvp1h-6BZ1oUk9PVA')
+    # 空字串要當成「沒設定」。只接 ImportError 的話，`.env` 不在時 config 給的
+    # 是 `''`，一路傳到 Drive API 變成 `driveId=`，換回一個看不出原因的 403。
+    # 判斷集中在 drive_inventory，不在這裡抄第二份（2026-12-14 審查：原本只修了
+    # 搬家後的那一半，於是同一台機器上步驟 1.5 綠燈、步驟 2 吃 403）。
+    from geobingan_sync.drive_inventory import default_shared_drive_id
+    SHARED_DRIVE_ID = default_shared_drive_id()
     print(f"✅ 已載入認證配置（用戶: {USER_EMAIL}）", flush=True)
 except ImportError as e:
     print("❌ 找不到 config.py 或缺少必要設定")
@@ -71,7 +73,6 @@ from geobingan_sync.drive_inventory import (          # noqa: E402
     get_drive_service,
     list_all_folders,
     list_all_pdfs_with_folder_info,
-    save_pdf_inventory,
 )
 
 # DAYS_AGO, MAX_UPLOADS, DELAY_BETWEEN_UPLOADS 從 config.py (.env) 載入
@@ -683,7 +684,13 @@ def main(city: dict = None, catchup_days: int = None, yes: bool = False,
     print("=" * 60)
 
     # 初始化
-    service = get_drive_service()
+    try:
+        service = get_drive_service()
+    except FileNotFoundError as e:
+        # 金鑰不見了是設定問題，印一行就好，不要在正式日誌裡吐 traceback。
+        # （`get_drive_service` 本身不再 `sys.exit`：函式庫層不該替入口決定生死。）
+        print(f"❌ {e}")
+        sys.exit(1)
     state = load_state()
 
     print(f"\n📊 狀態:")
@@ -711,9 +718,10 @@ def main(city: dict = None, catchup_days: int = None, yes: bool = False,
         print("❌ 未找到任何 PDF 檔案")
         sys.exit(1)
 
-    # 掃描結果寫入獨立 inventory（月度趨勢/decline 分析的資料來源）
-    save_pdf_inventory(all_pdfs)
-
+    # inventory **不在這裡寫**（2026-12-14）：這一步的掃描範圍是「本次 city 的
+    # 硬碟」，而 `main(city=...)` 會把 SHARED_DRIVE_ID 覆寫成該城市的值。寫下去
+    # 就會把步驟 1.5 那份（全部啟用城市）蓋成單一城市的，月度趨勢跟著只看到一個
+    # 城市——而且這條路徑上沒有「0 筆不覆寫」那道保護。寫入者只留步驟 1.5 一個。
     # 寫回 state：讓 load_state 的 legacy cache 移除（一次性瘦身）落盤
     with state_lock:
         save_state(state)

@@ -276,16 +276,35 @@ def check_monthly_activity_trend(notify: bool = False):
 
     print(f"\n⚠️  月度監測活動異常下滑\n{msg}")
 
-    if notify:
-        try:
-            from geobingan_sync.notify import send_notification
-            send_notification(
-                f'⚠️ {last_label} 監測報告下滑 {drop_pct:.0f}%',
-                msg,
-                use_clickup=True,
-            )
-        except Exception as e:
-            print(f"  通知發送失敗: {e}")
+    # 🔴 2026-12-14 兩輪審查都抓到：底下這段原本寫在 `if notify:` **外面**，
+    # 於是有兩種方式會把這個月的告警靜靜吞掉：
+    #   1. 乾跑（不帶 --notify）沒發通知，卻寫了 `last_alerted_month`；下一輪帶
+    #      `--notify` 時「同一個月只警告一次」就直接 return，通知呼叫 0 次。
+    #      而健檢給的修復指示正好是跑不帶 --notify 的那條命令——照著做就吞掉。
+    #   2. 帶了 --notify 但通道失敗（例外被吃掉）時，狀態照樣落地，不會重試。
+    # README 寫的是「不帶 --notify 的乾跑為唯讀，不會悄悄把問題標成『已看過』」，
+    # 而且 alert_state 早就是 **plan → send → commit**；這裡跟著同一條規矩走。
+    if not notify:
+        print("  （乾跑）唯讀：沒有發送，也不記「已告警」——帶 --notify 那輪仍會送")
+        return
+
+    delivered = False
+    try:
+        from geobingan_sync.notify import send_notification
+        results = dict(send_notification(
+            f'⚠️ {last_label} 監測報告下滑 {drop_pct:.0f}%',
+            msg,
+            use_clickup=True,
+        ))
+        # 送達與否看 **ClickUp**：macOS 通知在這台機器上本來就常失敗（osascript
+        # 回非零），拿它當依據會把「沒送出去」記成「已送出」。
+        delivered = bool(results.get('ClickUp'))
+    except Exception as e:
+        print(f"  通知發送失敗: {e}")
+
+    if not delivered:
+        print("  告警沒有送達，狀態不落地——下一輪會再產生同一則重試")
+        return
 
     state['last_alerted_month'] = last_label
     try:

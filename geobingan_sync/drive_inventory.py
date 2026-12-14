@@ -24,21 +24,35 @@ v2 的設定、也拿不到 v2 的 token**，v2 關站那天這份清單不會�
 """
 import json
 import os
-import sys
 from datetime import datetime
 from typing import Dict, List
 
-from google.oauth2 import service_account
-from googleapiclient.discovery import build
-from googleapiclient.errors import HttpError
-
 from geobingan_sync import REPO_ROOT
 
-SERVICE_ACCOUNT_FILE = os.environ.get(
-    'GOOGLE_CREDENTIALS',
-    str(REPO_ROOT / 'credentials.json')
-)
 SCOPES = ['https://www.googleapis.com/auth/drive.readonly']
+
+#: **google 套件刻意不在模組層匯入。** 健檢（`health_check.py`）只為了拿
+#: `PDF_INVENTORY_FILE` 就會匯入這支，而健檢是最後一道防線——Google API client
+#: 任何一個 import 壞掉都不該讓整支健檢起不來，連唯一還能動手的「JWT Token」
+#: 那盞燈都沒有。所以 `get_drive_service()` 要用的時候才匯入。
+
+
+def service_account_file() -> str:
+    """Google 服務帳號金鑰的位置。**呼叫時才解析，不在匯入時定案。**
+
+    🔴 2026-12-14 外部審查抓到：原本在模組層就讀 `os.environ['GOOGLE_CREDENTIALS']`，
+    而 `.env` 是 `geobingan_sync.config` 匯入時才載入的。新步驟先匯入這支、後來
+    才間接碰到 config，於是**只寫在 `.env` 裡**的自訂金鑰路徑會被忽略，指回
+    repo 根目錄的 `credentials.json` 然後 exit 1；而舊的上傳入口先載 config，
+    所以同一台機器上步驟 2 正常、步驟 1.5 死掉。正式 `.env` 目前設的值剛好等於
+    預設路徑，所以這是潛伏的，不是已經壞掉的。
+    """
+    try:
+        from geobingan_sync.config import GOOGLE_CREDENTIALS as configured
+    except ImportError:
+        configured = ''
+    return configured or os.environ.get('GOOGLE_CREDENTIALS') \
+        or str(REPO_ROOT / 'credentials.json')
 
 #: 全 Drive 掃描結果的獨立 snapshot（每輪寫一次）。
 PDF_INVENTORY_FILE = './state/pdf_inventory.json'
@@ -72,13 +86,18 @@ def save_pdf_inventory(all_pdfs: list, path: str = None) -> bool:
     檔存在時才移除 legacy cache，故失敗時 fallback 資料源不會被毀。
     """
     path = path or PDF_INVENTORY_FILE
-    os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f"{path}.tmp.{os.getpid()}"
     payload = {
         'last_scan': datetime.now().isoformat(),
         'pdfs': all_pdfs,
     }
     try:
+        # makedirs 也要在 try 裡：docstring 承諾「寫入失敗回報 False、不中斷流程」，
+        # 而 `os.makedirs('')`（傳進沒有目錄成分的檔名時）會丟 FileNotFoundError
+        # ——承諾就在這裡跳票（2026-12-14 外部審查）。
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         with open(tmp, 'w', encoding='utf-8') as f:
             json.dump(payload, f, ensure_ascii=False)
         os.replace(tmp, path)
@@ -94,15 +113,23 @@ def save_pdf_inventory(all_pdfs: list, path: str = None) -> bool:
 
 
 def get_drive_service():
-    """初始化 Google Drive API（Service Account）"""
+    """初始化 Google Drive API（Service Account）。
+
+    金鑰路徑與 google 套件都在這裡才解析／匯入，理由見 `service_account_file()`
+    與模組上方的註解。找不到金鑰時丟例外而不是 `sys.exit(1)`：呼叫端要能把它
+    印成一行看得懂的訊息、讓整輪繼續，而不是被一個函式庫層的函式拖著一起死。
+    """
+    from google.oauth2 import service_account
+    from googleapiclient.discovery import build
+
+    key_file = service_account_file()
     print("🔑 初始化 Google Drive API (Service Account)", flush=True)
 
-    if not os.path.exists(SERVICE_ACCOUNT_FILE):
-        print(f"❌ 找不到 Service Account 金鑰: {SERVICE_ACCOUNT_FILE}")
-        sys.exit(1)
+    if not os.path.exists(key_file):
+        raise FileNotFoundError(f'找不到 Service Account 金鑰: {key_file}')
 
     credentials = service_account.Credentials.from_service_account_file(
-        SERVICE_ACCOUNT_FILE, scopes=SCOPES)
+        key_file, scopes=SCOPES)
 
     service = build('drive', 'v3', credentials=credentials)
     print(f"✅ 已初始化 ({credentials.service_account_email})", flush=True)
@@ -145,6 +172,8 @@ def list_all_pdfs_with_folder_info(service, folders: List[Dict],
         List of dict with keys: id, name, size, modifiedTime, folder_id, folder_name
     """
     # 建立 folder_id → folder_name 的查找表
+    from googleapiclient.errors import HttpError
+
     folder_lookup = {f['id']: f['name'] for f in folders}
 
     # 單一查詢掃描整個 Shared Drive 的所有 PDF（分頁處理）
@@ -264,17 +293,43 @@ def list_all_pdfs_with_folder_info(service, folders: List[Dict],
     return all_pdfs
 
 
-def scan_and_save(service=None, shared_drive_id: str = None, path: str = None):
-    """掃描整個共享雲端硬碟並寫出 inventory。回 (pdfs, saved)。
+def enabled_drive_ids() -> List[str]:
+    """所有啟用城市的共享雲端硬碟 ID（去重、保序）。
+
+    2026-12-14 審查抓到：原本只掃 `default_shared_drive_id()` 一個，而
+    `sync_permits`／`upload_pdfs` 都是走 `get_enabled_cities()`。現在只有台北啟用
+    所以看不出來，第二個城市一開，清單與月度趨勢就只涵蓋其中一個硬碟——
+    而「少一個城市」在輸出上長得跟「報告變少了」一模一樣。
+    """
+    try:
+        from geobingan_sync.city_config import get_enabled_cities, resolve_city
+    except ImportError:
+        return [default_shared_drive_id()]
+    ids: List[str] = []
+    for city in get_enabled_cities():
+        did = (resolve_city(city).get('shared_drive_id') or '').strip() \
+            or default_shared_drive_id()
+        if did not in ids:
+            ids.append(did)
+    return ids or [default_shared_drive_id()]
+
+
+def scan_and_save(service=None, drive_ids: List[str] = None, path: str = None):
+    """掃描所有啟用城市的共享雲端硬碟並寫出 inventory。回 (pdfs, saved)。
 
     掃不到任何 PDF 時**不寫檔**：那是「沒量到」，不是「硬碟空了」，覆蓋上去會
     把唯一一份清單換成 0 筆，月度趨勢就會從「停更」變成「歸零」——比停更更糟。
+
+    任何一個硬碟掃到一半出錯就讓例外往上拋，**不寫半份清單**：少一個城市的
+    清單寫下去，月度趨勢會把它讀成「報告變少了」。同一條理由。
     """
-    shared_drive_id = shared_drive_id or default_shared_drive_id()
+    drive_ids = drive_ids or enabled_drive_ids()
     service = service or get_drive_service()
-    folders = list_all_folders(service, shared_drive_id)
-    print(f"✅ 找到 {len(folders)} 個資料夾")
-    pdfs = list_all_pdfs_with_folder_info(service, folders, shared_drive_id)
+    pdfs: List[Dict] = []
+    for did in drive_ids:
+        folders = list_all_folders(service, did)
+        print(f"✅ 找到 {len(folders)} 個資料夾（drive {did[:8]}…）")
+        pdfs.extend(list_all_pdfs_with_folder_info(service, folders, did))
     if not pdfs:
         print("⚠️  掃描結果 0 筆 PDF——不覆寫現有 inventory（未取得 ≠ 0）")
         return pdfs, False

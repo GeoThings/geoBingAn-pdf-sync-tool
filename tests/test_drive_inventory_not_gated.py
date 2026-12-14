@@ -19,11 +19,12 @@
   3. 清單這輪沒更新就**不要拿它算趨勢**（那正是 12/07 那則假警報的成因）。
   4. 趨勢檢查只有**一個**呼叫端。兩個呼叫端＝兩份進度，遲早有一份漏掉。
 """
-import io
 import os
 import re
 import sys
 import tokenize
+
+import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from geobingan_sync import drive_inventory
@@ -81,8 +82,114 @@ class TestTheScannerCannotTouchV2:
 
     def test_the_upload_step_depends_on_the_scanner_not_the_other_way_round(self):
         from geobingan_sync.steps import upload_pdfs
-        assert upload_pdfs.save_pdf_inventory is drive_inventory.save_pdf_inventory
         assert upload_pdfs.list_all_folders is drive_inventory.list_all_folders
+        assert upload_pdfs.PDF_INVENTORY_FILE == drive_inventory.PDF_INVENTORY_FILE
+
+    def test_the_inventory_has_exactly_one_writer(self):
+        """步驟 2 不可以再寫這份清單。
+
+        2026-12-14 審查抓到：它的掃描範圍是「本次 city 的硬碟」（`main(city=...)`
+        會覆寫 SHARED_DRIVE_ID），寫下去就把步驟 1.5 那份（全部啟用城市）蓋成單一
+        城市的，而且這條路徑上沒有「0 筆不覆寫」那道保護。
+        """
+        hits = []
+        own = os.path.join('geobingan_sync', 'drive_inventory.py')
+        for dirpath, _dirs, files in os.walk(os.path.join(ROOT, 'geobingan_sync')):
+            for name in files:
+                if not name.endswith('.py'):
+                    continue
+                path = os.path.join(dirpath, name)
+                rel = os.path.relpath(path, ROOT)
+                if rel == own:
+                    continue                      # 定義在這裡，不算呼叫
+                for i, line in enumerate(open(path, encoding='utf-8'), 1):
+                    if 'save_pdf_inventory(' in line and not line.lstrip().startswith('#'):
+                        hits.append(f'{rel}:{i}')
+        # 唯一的呼叫點在 drive_inventory.scan_and_save() 裡面（已排除），
+        # 所以這裡應該一個都找不到。步驟 2 以前就是在這裡多寫一次。
+        assert hits == [], f'inventory 不該有第二個寫入者：{hits}'
+
+    def test_the_credentials_path_is_resolved_at_call_time_not_import_time(self, monkeypatch):
+        """🔴 2026-12-14 外部審查：`.env` 是 config 匯入時才載入的。
+
+        原本在模組層就讀 `os.environ['GOOGLE_CREDENTIALS']`，於是**只寫在 .env 裡**
+        的自訂金鑰路徑會被忽略——而舊的上傳入口先載 config，所以同一台機器上
+        步驟 2 正常、步驟 1.5 指回 repo 根目錄然後死掉。
+        """
+        assert not hasattr(drive_inventory, 'SERVICE_ACCOUNT_FILE'), \
+            '匯入時就定案的常數又回來了'
+        import geobingan_sync.config as config
+        monkeypatch.setattr(config, 'GOOGLE_CREDENTIALS', '/tmp/from-dotenv.json',
+                            raising=False)
+        assert drive_inventory.service_account_file() == '/tmp/from-dotenv.json'
+
+    def test_the_health_check_does_not_drag_in_google_at_import(self):
+        """健檢是最後一道防線：google 套件壞掉不該讓它整支起不來。
+
+        它只為了拿 `PDF_INVENTORY_FILE` 就會匯入 drive_inventory，所以那支的
+        google 匯入一律放在用到的函式裡（2026-12-14 審查：PR 分支原本會在
+        import health_check 時載入 40 個 google* 模組，main 分支是 0 個）。
+        """
+        import ast
+        tree = ast.parse(open(drive_inventory.__file__, encoding='utf-8').read())
+        module_level = []
+        for node in tree.body:                    # 只看模組層，不看函式裡的
+            if isinstance(node, ast.Import):
+                module_level += [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                module_level.append(node.module or '')
+        offenders = [m for m in module_level
+                     if m.split('.')[0] in ('google', 'googleapiclient')]
+        assert offenders == [], f'google 套件又回到模組層了：{offenders}'
+
+    def test_every_enabled_city_drive_is_scanned(self, monkeypatch):
+        """`sync_permits`／`upload_pdfs` 都走 get_enabled_cities，這一步也要。
+
+        「少掃一個城市」在月度趨勢的輸出上長得跟「報告變少了」一模一樣。
+        """
+        import geobingan_sync.city_config as cc
+        monkeypatch.setattr(cc, 'get_enabled_cities',
+                            lambda: [{'id': 'a', 'shared_drive_id': 'drive-a'},
+                                     {'id': 'b', 'shared_drive_id': 'drive-b'}])
+        monkeypatch.setattr(cc, 'resolve_city', lambda c: c)
+        assert drive_inventory.enabled_drive_ids() == ['drive-a', 'drive-b']
+
+        seen = []
+        monkeypatch.setattr(drive_inventory, 'get_drive_service', lambda: object())
+        monkeypatch.setattr(drive_inventory, 'list_all_folders',
+                            lambda s, d: (seen.append(d), [])[1])
+        monkeypatch.setattr(drive_inventory, 'list_all_pdfs_with_folder_info',
+                            lambda s, f, d: [{'id': d}])
+        monkeypatch.setattr(drive_inventory, 'save_pdf_inventory', lambda p, path=None: True)
+        pdfs, saved = drive_inventory.scan_and_save()
+        assert seen == ['drive-a', 'drive-b']
+        assert [p['id'] for p in pdfs] == ['drive-a', 'drive-b'], '兩個硬碟要合併'
+
+    def test_a_partial_scan_is_not_written(self, monkeypatch):
+        """其中一個硬碟掃到一半出錯 → 不寫半份清單（少一個城市＝假的下滑）。"""
+        monkeypatch.setattr(drive_inventory, 'enabled_drive_ids', lambda: ['a', 'b'])
+        monkeypatch.setattr(drive_inventory, 'get_drive_service', lambda: object())
+        monkeypatch.setattr(drive_inventory, 'list_all_folders', lambda s, d: [])
+
+        def _pdfs(s, f, d):
+            if d == 'b':
+                raise RuntimeError('drive b exploded')
+            return [{'id': 'a1'}]
+
+        monkeypatch.setattr(drive_inventory, 'list_all_pdfs_with_folder_info', _pdfs)
+        wrote = []
+        monkeypatch.setattr(drive_inventory, 'save_pdf_inventory',
+                            lambda p, path=None: wrote.append(p))
+        with pytest.raises(RuntimeError):
+            drive_inventory.scan_and_save()
+        assert wrote == []
+
+    def test_the_upload_step_shares_the_drive_id_rule(self):
+        """空字串硬碟 ID 的判斷只有一份，不是兩份（審查：原本只修了搬家後那半）。"""
+        src = python_code_only(
+            os.path.join(ROOT, 'geobingan_sync', 'steps', 'upload_pdfs.py'))
+        assert 'default_shared_drive_id' in src
+        assert "SHARED_DRIVE_ID'," not in src, '又抄了第二份 fallback'
 
     def test_an_empty_config_value_is_not_an_answer(self, monkeypatch):
         """🔴 2026-12-14 worktree 實測：`.env` 不在時 config 給的是 `''`。
@@ -196,7 +303,7 @@ class TestAStaleListIsNotUsedForTheTrend:
         monkeypatch.setattr(drive_inventory, 'list_all_pdfs_with_folder_info',
                             lambda s, f, d: [])
 
-        pdfs, saved = drive_inventory.scan_and_save(shared_drive_id='d')
+        pdfs, saved = drive_inventory.scan_and_save(drive_ids=['d'])
         assert (pdfs, saved) == ([], False)
         assert 'old' in inv.read_text(encoding='utf-8'), '唯一一份清單被 0 筆蓋掉了'
 

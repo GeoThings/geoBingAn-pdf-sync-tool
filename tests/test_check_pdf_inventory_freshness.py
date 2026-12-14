@@ -124,3 +124,51 @@ def test_it_is_registered_in_the_default_checks():
     assert '雲端硬碟清單' in names
     fn = dict(health_check.DEFAULT_CHECKS)['雲端硬碟清單']
     assert fn is health_check.check_pdf_inventory_freshness
+
+
+class TestTheContentMustBeUsable:
+    """🔴 2026-12-14 外部審查抓到，而且抓在這支檢查自己要擋的那條教訓上。
+
+    原本寫 `len(inv.get('pdfs') or [])`，於是：
+      * 缺 `pdfs` 或 `pdfs: null` → 「0 筆」＋**綠燈**
+      * `pdfs: "invalid"`        → 「7 筆」＋**綠燈**（數的是字串長度）
+    而月度趨勢那一端拿不到 list 就直接 return——「沒有分析，健檢卻正常」。
+    檔案在、時間新鮮，不等於內容可用。**未取得 ≠ 0。**
+    """
+
+    def _fresh(self, tmp_path, payload, name):
+        p = tmp_path / name
+        p.write_text(json.dumps(payload), encoding='utf-8')
+        s = tmp_path / ('sync_' + name)
+        s.write_text(json.dumps({'last_run': '2026-12-14T07:00:00'}), encoding='utf-8')
+        return health_check.check_pdf_inventory_freshness(
+            inventory_path=str(p), sync_path=str(s), now=NOW)
+
+    def test_a_missing_pdfs_key_is_not_zero(self, tmp_path):
+        level, msg = self._fresh(tmp_path, {'last_scan': '2026-12-14T06:00:00'}, 'a.json')
+        assert level == 'error' and '未取得 ≠ 0' in msg
+
+    def test_a_null_pdfs_value_is_not_zero(self, tmp_path):
+        level, msg = self._fresh(
+            tmp_path, {'last_scan': '2026-12-14T06:00:00', 'pdfs': None}, 'b.json')
+        assert level == 'error' and 'NoneType' in msg
+
+    def test_a_string_is_not_counted_by_its_length(self, tmp_path):
+        """`pdfs: "invalid"` 原本會報「7 筆」——那是字串長度，不是報告數。"""
+        level, msg = self._fresh(
+            tmp_path, {'last_scan': '2026-12-14T06:00:00', 'pdfs': 'invalid'}, 'c.json')
+        assert level == 'error'
+        assert '7 筆' not in msg and 'str' in msg
+
+    def test_an_empty_list_is_not_a_green_light(self, tmp_path):
+        """雲端硬碟不會真的一份報告都沒有：0 筆是沒量到。"""
+        level, msg = self._fresh(
+            tmp_path, {'last_scan': '2026-12-14T06:00:00', 'pdfs': []}, 'd.json')
+        assert level == 'error' and '未取得 ≠ 0' in msg
+
+    def test_a_real_list_still_passes(self, tmp_path):
+        level, msg = self._fresh(
+            tmp_path,
+            {'last_scan': '2026-12-14T06:00:00', 'pdfs': [{'id': 'p1'}, {'id': 'p2'}]},
+            'e.json')
+        assert level == 'ok' and '2 筆' in msg

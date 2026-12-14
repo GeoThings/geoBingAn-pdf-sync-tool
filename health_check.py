@@ -413,8 +413,6 @@ def check_launchd_jobs():
     return 'ok', f'{len(jobs)} 個排程 job 正常'
 
 
-#: 被檢查對象的 DNS 只等這麼久。等它只是為了避開 post-wake 的 DNS race，
-#: 不值得每天拿整份預算去等一台可能已經關掉的主機。
 def alert_channel_hosts():
     """**送得出告警的通道** host。只有這一群能決定「網路就緒」。"""
     from geobingan_sync import config
@@ -533,9 +531,25 @@ def check_pdf_inventory_freshness(inventory_path=None, sync_path=None, now=None)
         with open(inventory_path, 'r', encoding='utf-8') as f:
             inv = json.load(f)
         scanned = _dt.fromisoformat(inv['last_scan'])
-        count = len(inv.get('pdfs') or [])
     except Exception as e:                                          # noqa: BLE001
         return 'error', f'PDF 清單讀取失敗: {e}——月度監測趨勢會拿不到資料'
+
+    # 🔴 2026-12-14 外部審查抓到的，而且抓在這支檢查自己要擋的那條教訓上：
+    # 原本寫 `len(inv.get('pdfs') or [])`，於是
+    #   * 缺 `pdfs` 或 `pdfs: null` → 「0 筆」＋綠燈
+    #   * `pdfs: "invalid"`        → 「7 筆」＋綠燈（數的是字串長度）
+    # 而月度趨勢那一端拿不到 list 就直接 return——變成「沒有分析、健檢卻正常」。
+    # 檔案存在、時間也新鮮，不等於內容可用。**未取得 ≠ 0。**
+    pdfs = inv.get('pdfs')
+    if not isinstance(pdfs, list):
+        return 'error', (
+            f'PDF 清單內容不可用：pdfs 是 {type(pdfs).__name__}，不是清單'
+            f'——月度監測趨勢會拿不到資料（未取得 ≠ 0）')
+    count = len(pdfs)
+    if count == 0:
+        return 'error', (
+            'PDF 清單是空的（0 筆）——雲端硬碟不會真的一份報告都沒有，'
+            '這是沒量到，不是量到 0（未取得 ≠ 0）')
 
     age_days = (now - scanned).total_seconds() / 86400
     base = f'清單 {scanned:%Y-%m-%d} 掃描、{count} 筆'
@@ -573,6 +587,28 @@ def check_pdf_inventory_freshness(inventory_path=None, sync_path=None, now=None)
 #: 「JWT Token」**刻意留著**，雖然卡上也點名了它：步驟 2.5／3／5 到現在仍然靠
 #: 這張 token 決定做不做，2026-12-14 10:00 那輪就是它過期才整輪記 partial。先拿
 #: 燈、不動那幾步，等於「沒有燈，但東西照樣停」。它要走，得跟那幾步一起走。
+#: **已退場的檢查：名稱 → 為什麼不再檢查。**
+#:
+#: 🔴 2026-12-14 兩輪審查都抓到同一條，而且抓在這個 PR 自稱釘住的不變量上：
+#: 把一項檢查從 `DEFAULT_CHECKS` 拿掉，只是讓它不再出現在 `current` 裡，而
+#: `plan_alerts` 對「上一輪有、這一輪沒有」的 key 一律發 `resolved`。於是升級後
+#: 第一輪會貼出「✅ 已恢復：上傳暫停」並且 @ 人（error 級解除要送到人）——
+#: 而 `.pause_upload` 還在、上傳還停著。拿正式 `state/alert_state_healthcheck.json`
+#: 的副本模擬，標題是「⚠️ geoBingAn 健康檢查：2 個問題、1 個已恢復」。
+#:
+#: 「不再檢查」的語意 PR #127 已經造好了（`skipped` 帶理由 → `format_events`
+#: 印成「⏭️ 不再檢查：X（理由）」），這裡只要把退場的項目餵進同一條路。
+#:
+#: 只在舊狀態裡還留著該項告警時才餵——否則那行 ⏭️ 會每天印到天荒地老，
+#: 又變回 #127 要消滅的那種「永遠亮著的燈」。關一次就乾淨了。
+RETIRED_CHECKS = {
+    'API 連線': 'v2（riskmap.today）退場，健檢不再對它發任何請求',
+    '解析積壓': 'v2 退場，沒有佇列可以問了',
+    '解析預算': 'v2 退場，不再有上傳或重推會吃後端的解析額度',
+    '上傳暫停': 'v2 退場，上傳不會恢復，這支旗標已無意義',
+}
+
+
 DEFAULT_CHECKS = [
     ('JWT Token', check_token),
     ('磁碟空間', check_disk),
@@ -636,6 +672,19 @@ def run_health_check(checks=None, notify=False, alert_state=None, now=None, send
         elif status != 'ok':
             issues.append(f'{icon} {name}: {message}')
             current[name] = (status, message)
+
+    # 退場的檢查：舊狀態裡還留著它的告警時，要走「不再檢查」把燈關掉，
+    # 而不是讓它從 current 消失後被當成「已恢復」（理由見 RETIRED_CHECKS）。
+    ran = {name for name, _ in checks}
+    for name, reason in RETIRED_CHECKS.items():
+        if name in ran:
+            # 又被加回 DEFAULT_CHECKS 了，別插手。比對的是「這輪跑過哪些名字」而
+            # 不是 current／skipped——回 `ok` 的檢查兩邊都不會出現，用後者判斷會把
+            # 「還在跑而且今天是綠的」誤判成退場（這支測試：解析積壓真的恢復那次）。
+            continue
+        if name in alert_state.load():
+            skipped[name] = f'已退場——{reason}'
+            print(f"  ⏭️ {name}: 已退場——{reason}")
 
     print("=" * 50)
     if issues:
