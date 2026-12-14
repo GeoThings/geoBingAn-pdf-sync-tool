@@ -39,18 +39,22 @@ try:
         DAYS_AGO,
         MAX_UPLOADS
     )
-    # 空字串要當成「沒設定」。只接 ImportError 的話，`.env` 不在時 config 給的
-    # 是 `''`，一路傳到 Drive API 變成 `driveId=`，換回一個看不出原因的 403。
-    # 判斷集中在 drive_inventory，不在這裡抄第二份（2026-12-14 審查：原本只修了
-    # 搬家後的那一半，於是同一台機器上步驟 1.5 綠燈、步驟 2 吃 403）。
-    from geobingan_sync.drive_inventory import default_shared_drive_id
-    SHARED_DRIVE_ID = default_shared_drive_id()
     print(f"✅ 已載入認證配置（用戶: {USER_EMAIL}）", flush=True)
 except ImportError as e:
     print("❌ 找不到 config.py 或缺少必要設定")
     print(f"   錯誤: {e}")
     print("   請參考 geobingan_sync/config.py.example 建立 geobingan_sync/config.py")
     sys.exit(1)
+
+# 空字串要當成「沒設定」。只接 ImportError 的話，`.env` 不在時 config 給的是
+# `''`，一路傳到 Drive API 變成 `driveId=`，換回一個看不出原因的 403。判斷集中在
+# drive_inventory，不在這裡抄第二份（2026-12-14 審查：原本只修了搬家後那一半，
+# 於是同一台機器上步驟 1.5 綠燈、步驟 2 吃 403）。
+# 放在 try 外面：它在裡面的話，drive_inventory 匯入失敗會被報成
+# 「找不到 config.py 或缺少必要設定」，指著錯的方向（複審 N3）。
+from geobingan_sync.drive_inventory import default_shared_drive_id    # noqa: E402
+
+SHARED_DRIVE_ID = default_shared_drive_id()
 
 # 全域變數：當前使用的 Token
 current_access_token = JWT_TOKEN
@@ -78,9 +82,10 @@ from geobingan_sync.drive_inventory import (          # noqa: E402
 # DAYS_AGO, MAX_UPLOADS, DELAY_BETWEEN_UPLOADS 從 config.py (.env) 載入
 
 # 檔名日期的 rolling 窗：比這個更舊的報告不會被挑進本輪上傳。
-# 這是**暫停後恢復時會不會漏掉舊報告**的那一個窗，所以 health_check.check_pause
-# 要跟著它走，不是另外抄一份數字——2026-10-27 查到同一個 30 被硬寫在兩個檔案
-# 共四處，而 `.pause_upload` 的註記甚至寫成 21 天（那是 DAYS_AGO，是另一個窗）。
+# 這是**暫停後恢復時會不會漏掉舊報告**的那一個窗。
+# 〔歷史〕原本 `health_check.check_pause` 會讀這個常數來決定「暫停超過檔名窗要
+# 升級成 error」，所以當時特別註明不可以抄一份數字——2026-10-27 查到同一個 30 被
+# 硬寫在兩個檔案共四處。那一項已於 2026-12-14 隨 v2 退場移除，現在只剩這裡在用。
 FILENAME_DATE_CUTOFF_DAYS = 30
 
 # 並行上傳設定

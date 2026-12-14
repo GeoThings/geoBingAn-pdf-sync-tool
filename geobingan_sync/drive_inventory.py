@@ -51,8 +51,14 @@ def service_account_file() -> str:
         from geobingan_sync.config import GOOGLE_CREDENTIALS as configured
     except ImportError:
         configured = ''
-    return configured or os.environ.get('GOOGLE_CREDENTIALS') \
-        or str(REPO_ROOT / 'credentials.json')
+    path = configured or os.environ.get('GOOGLE_CREDENTIALS') or 'credentials.json'
+    # **相對路徑一律接到 repo 根目錄，不接到當下的工作目錄。**
+    # 複審 N1 抓到：`config.GOOGLE_CREDENTIALS` 的預設是 `'./credentials.json'`，
+    # 永遠非空，所以原本寫的 `... or str(REPO_ROOT / ...)` 後兩段其實是死碼，而
+    # 預設路徑從「絕對」悄悄變成「相對 CWD」。排程那條路徑 `run_weekly_sync.sh`
+    # 有 `cd "$SCRIPT_DIR"` 所以看不出來，但從別的目錄手動跑就會找不到金鑰
+    # ——而且錯誤訊息會指著一個相對路徑，看不出它到底找去哪裡。
+    return path if os.path.isabs(path) else str(REPO_ROOT / path)
 
 #: 全 Drive 掃描結果的獨立 snapshot（每輪寫一次）。
 PDF_INVENTORY_FILE = './state/pdf_inventory.json'
@@ -322,14 +328,27 @@ def scan_and_save(service=None, drive_ids: List[str] = None, path: str = None):
 
     任何一個硬碟掃到一半出錯就讓例外往上拋，**不寫半份清單**：少一個城市的
     清單寫下去，月度趨勢會把它讀成「報告變少了」。同一條理由。
+
+    掃超過一個硬碟時，每筆會帶上 `drive_id`，來源才不會在合併時消失。
+    ⚠️ 消費端（`check_monthly_activity_trend`、`analyze_decline`）目前仍以
+    `folder_name`（建照號碼）分組，所以兩個城市若有同名資料夾，計數還是會併成
+    一筆。現在只有台北啟用，這是潛伏的；要開第二個城市之前得先處理消費端
+    （2026-12-14 複審 N2，這個 PR 不修，只把資訊留下來）。
     """
     drive_ids = drive_ids or enabled_drive_ids()
     service = service or get_drive_service()
     pdfs: List[Dict] = []
+    multi = len(drive_ids) > 1
     for did in drive_ids:
         folders = list_all_folders(service, did)
         print(f"✅ 找到 {len(folders)} 個資料夾（drive {did[:8]}…）")
-        pdfs.extend(list_all_pdfs_with_folder_info(service, folders, did))
+        found = list_all_pdfs_with_folder_info(service, folders, did)
+        if multi:
+            # 只在多硬碟時加：單一硬碟時每筆多一個欄位，等於把 4 萬多筆的清單
+            # 白白撐大，而那份檔案已經 10 MB 了。
+            for item in found:
+                item['drive_id'] = did
+        pdfs.extend(found)
     if not pdfs:
         print("⚠️  掃描結果 0 筆 PDF——不覆寫現有 inventory（未取得 ≠ 0）")
         return pdfs, False

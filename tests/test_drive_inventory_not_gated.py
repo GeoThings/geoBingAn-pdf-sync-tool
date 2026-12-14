@@ -223,6 +223,41 @@ class TestTheScannerCannotTouchV2:
         assert not hasattr(drive_inventory, 'SHARED_DRIVE_ID')
 
 
+    def test_a_relative_credentials_path_is_anchored_to_the_repo(self, monkeypatch):
+        """複審 N1：`config.GOOGLE_CREDENTIALS` 的預設是 `'./credentials.json'`。
+
+        它永遠非空，所以後面的 `or` 都是死碼，而預設路徑會從「絕對」悄悄變成
+        「相對 CWD」。排程那條路徑有 `cd "$SCRIPT_DIR"` 所以看不出來，從別的目錄
+        手動跑就會找不到金鑰，而錯誤訊息還指著一個相對路徑。
+        """
+        import geobingan_sync.config as config
+        monkeypatch.setattr(config, 'GOOGLE_CREDENTIALS', './credentials.json',
+                            raising=False)
+        resolved = drive_inventory.service_account_file()
+        assert os.path.isabs(resolved), f'相對路徑沒有被接起來：{resolved}'
+        assert resolved == str(drive_inventory.REPO_ROOT / 'credentials.json')
+
+    def test_an_absolute_credentials_path_is_left_alone(self, monkeypatch):
+        import geobingan_sync.config as config
+        monkeypatch.setattr(config, 'GOOGLE_CREDENTIALS', '/etc/keys/sa.json',
+                            raising=False)
+        assert drive_inventory.service_account_file() == '/etc/keys/sa.json'
+
+    def test_multiple_drives_tag_their_source(self, monkeypatch):
+        """合併多個硬碟時，來源不可以消失（複審 N2 的那一半）。"""
+        monkeypatch.setattr(drive_inventory, 'get_drive_service', lambda: object())
+        monkeypatch.setattr(drive_inventory, 'list_all_folders', lambda s, d: [])
+        monkeypatch.setattr(drive_inventory, 'list_all_pdfs_with_folder_info',
+                            lambda s, f, d: [{'name': 'x.pdf', 'folder_name': '110建字第1號'}])
+        monkeypatch.setattr(drive_inventory, 'save_pdf_inventory', lambda p, path=None: True)
+
+        pdfs, _ = drive_inventory.scan_and_save(drive_ids=['d1', 'd2'])
+        assert [p['drive_id'] for p in pdfs] == ['d1', 'd2']
+
+        single, _ = drive_inventory.scan_and_save(drive_ids=['d1'])
+        assert 'drive_id' not in single[0], \
+            '單一硬碟不要加欄位——4 萬多筆的清單已經 10 MB 了'
+
 # ---------- 2. 排程腳本裡那一步不在任何分支底下 ----------
 
 def _depth_at(lines, needle):
