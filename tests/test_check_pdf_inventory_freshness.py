@@ -167,6 +167,36 @@ class TestTheContentMustBeUsable:
             tmp_path, {'last_scan': '2026-12-14T06:00:00', 'pdfs': []}, 'd.json')
         assert level == 'error' and '未取得 ≠ 0' in msg
 
+    def test_a_null_name_with_a_good_folder_is_still_refused(self, tmp_path):
+        """隔離 name 那一道：folder_name 是好的，只有 name 是 None。
+
+        注入④ 當場抓到我的測試漏洞——原本那支的紀錄同時缺 folder_name，
+        所以是被另一道擋下的，name 這一道其實沒被驗過。
+        """
+        level, msg = self._fresh(
+            tmp_path,
+            {'last_scan': '2026-12-14T06:00:00',
+             'pdfs': [{'name': None, 'folder_name': '110建字第0001號'}]},
+            'n1.json')
+        assert level == 'error' and 'name' in msg and 'NoneType' in msg
+
+    def test_a_null_folder_name_with_a_good_name_is_still_refused(self, tmp_path):
+        """隔離 folder_name 那一道（注入⑤ 的對應）。"""
+        level, msg = self._fresh(
+            tmp_path,
+            {'last_scan': '2026-12-14T06:00:00',
+             'pdfs': [{'name': 'a-2026-11-01.pdf', 'folder_name': None}]},
+            'n2.json')
+        assert level == 'error' and 'folder_name' in msg
+
+    def test_an_empty_name_is_refused(self, tmp_path):
+        level, msg = self._fresh(
+            tmp_path,
+            {'last_scan': '2026-12-14T06:00:00',
+             'pdfs': [{'name': '', 'folder_name': '110建字第0001號'}]},
+            'n3.json')
+        assert level == 'error' and '空字串' in msg
+
     def test_a_real_list_still_passes(self, tmp_path):
         level, msg = self._fresh(
             tmp_path,

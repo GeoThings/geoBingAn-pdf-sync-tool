@@ -432,6 +432,32 @@ class TestAStaleListIsNotUsedForTheTrend:
         out = capsys.readouterr().out
         assert 'kaohsiung' in out and '還有它的資料' in out
 
+    def test_a_named_drive_that_had_data_is_still_blocked(self, tmp_path, monkeypatch,
+                                                          capsys):
+        """即使**指名**了，只要現有清單裡還有它的紀錄就不放行。
+
+        這支是刻意隔離那一道：上面那支的高雄沒被指名，所以是被「未指名」擋下的，
+        根本沒走到「曾經有資料」這條（2026-12-14 注入②當場抓到我的測試漏洞）。
+        """
+        inv = tmp_path / 'pdf_inventory.json'
+        inv.write_text(json.dumps({'last_scan': '2026-12-13T10:00:00', 'pdfs': [
+            {'name': 'a.pdf', 'folder_name': '110建字第0001號', 'drive_id': 'taipei'},
+            {'name': 'b.pdf', 'folder_name': '120建字第0002號', 'drive_id': 'kaohsiung'},
+        ]}), encoding='utf-8')
+        monkeypatch.setattr(drive_inventory, 'PDF_INVENTORY_FILE', str(inv))
+        monkeypatch.setattr(drive_inventory, 'get_drive_service', lambda: object())
+        monkeypatch.setattr(drive_inventory, 'list_all_folders', lambda s, d: [])
+        monkeypatch.setattr(drive_inventory, 'list_all_pdfs_with_folder_info',
+                            lambda s, f, d: [{'name': 'a.pdf',
+                                              'folder_name': '110建字第0001號'}]
+                            if d == 'taipei' else [])
+
+        pdfs, saved = drive_inventory.scan_and_save(
+            drive_ids=['taipei', 'kaohsiung'], allow_empty_drives=['kaohsiung'])
+        assert saved is False, '指名了也不該放行一個昨天還有資料的硬碟'
+        assert '還有它的資料' in capsys.readouterr().out
+        assert 'kaohsiung' in inv.read_text(encoding='utf-8')
+
     def test_an_unnamed_drive_is_not_released_by_someone_elses_flag(self, tmp_path,
                                                                    monkeypatch):
         """放行要指名。沒被指名的硬碟掃到 0 筆，照樣擋。"""
