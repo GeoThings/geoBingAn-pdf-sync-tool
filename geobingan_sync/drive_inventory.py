@@ -333,6 +333,16 @@ def inventory_problem(payload) -> str:
         folder = item.get('folder_name')
         if not isinstance(folder, str):
             return f'第 {i} 筆的 folder_name 是 {type(folder).__name__}，候選分析要用它'
+        # 消費端還會拿這兩個欄位去**分組**和**切片**，型別不對就是 TypeError：
+        # `drive_id` 進 `(drive_id, folder_name)` 這個 dict 鍵（list 不可雜湊）、
+        # `modifiedTime[:10]` 取日期（數字不能切片）。兩者都可以缺，但在的話要是字串。
+        # （2026-12-14 第四輪外部審查的故障注入；兩份正式清單都沒有這種值。）
+        drive_id = item.get('drive_id')
+        if drive_id is not None and not isinstance(drive_id, str):
+            return f'第 {i} 筆的 drive_id 是 {type(drive_id).__name__}，分組會炸'
+        modified = item.get('modifiedTime')
+        if modified is not None and not isinstance(modified, str):
+            return f'第 {i} 筆的 modifiedTime 是 {type(modified).__name__}，取日期會炸'
     return ''
 
 
@@ -358,27 +368,42 @@ def enabled_drive_ids() -> List[str]:
 
 
 def drives_with_existing_records(path: str = None):
-    """現有清單裡有資料的硬碟。回 (有標記的 drive_id 集合, 有沒有未標記的紀錄)。
+    """現有清單裡有資料的硬碟。回 `(有標記的 drive_id 集合, 有沒有未標記的紀錄, 問得準不準)`。
 
     單一硬碟掃出來的清單不帶 `drive_id`（刻意的，見 `scan_and_save`），所以
     「有未標記的紀錄」代表**無法歸屬**——那種情況下不能放行任何硬碟掃到 0 筆，
     因為我們分不出那些紀錄是不是正屬於它。
+
+    🔴 第三個回傳值是 2026-12-14 第四輪外部審查加的：原本讀不到檔案就回
+    `(set(), False)`，而呼叫端把它讀成「確認沒有既有資料、也沒有無法歸屬的紀錄」
+    ——於是**清單損毀時反而最容易放行**。實測：把正式 43,925 筆分流、11 月的 690 筆
+    分給 B，清單可讀時 `saved=False`，清單損毀或讀取拋 `PermissionError` 時
+    `saved=True`、只剩 43,235 筆，健檢回 ok、趨勢印出「2026-11 = 0、下滑 100%」。
+    「讀不到」和「確認沒有」必須分開——這就是**沒查過不算通過**。
+
+    檔案**不存在**算「問得準」（第一次掃描本來就沒有舊清單，沒有東西會被弄丟）；
+    存在但讀不開、解不出、或內容不可用，算「問不準」。
     """
+    target = path or PDF_INVENTORY_FILE
+    if not os.path.exists(target):
+        return set(), False, True          # 還沒有舊清單，沒有東西會被蓋掉
     try:
-        with open(path or PDF_INVENTORY_FILE, 'r', encoding='utf-8') as f:
-            pdfs = json.load(f).get('pdfs') or []
+        with open(target, 'r', encoding='utf-8') as f:
+            payload = json.load(f)
     except (OSError, ValueError):
-        return set(), False
+        return set(), False, False         # 讀不到就是問不準
+    if not isinstance(payload, dict) or not isinstance(payload.get('pdfs'), list):
+        return set(), False, False
     tagged, untagged = set(), False
-    for item in pdfs:
+    for item in payload['pdfs']:
         if not isinstance(item, dict):
-            continue
+            return set(), False, False    # 內容壞掉，歸屬不可信
         did = item.get('drive_id')
-        if did:
+        if isinstance(did, str) and did:
             tagged.add(did)
         else:
             untagged = True
-    return tagged, untagged
+    return tagged, untagged, True
 
 
 def scan_and_save(service=None, drive_ids: List[str] = None, path: str = None,
@@ -427,11 +452,13 @@ def scan_and_save(service=None, drive_ids: List[str] = None, path: str = None,
     # 「歸零」，而且新的掃描時間會把缺口蓋掉。
     allowed = set(allow_empty_drives or ())
     if empty:
-        had_records, untagged = drives_with_existing_records(path)
+        had_records, untagged, known = drives_with_existing_records(path)
         blocked = []
         for did in empty:
             if did not in allowed:
                 blocked.append(f'{did}（未指名放行）')
+            elif not known:
+                blocked.append(f'{did}（現有清單讀不到或內容不可用，無法確認會不會弄丟資料）')
             elif did in had_records:
                 blocked.append(f'{did}（現有清單裡還有它的資料，0 筆＝沒量到）')
             elif untagged:
@@ -447,5 +474,15 @@ def scan_and_save(service=None, drive_ids: List[str] = None, path: str = None,
     if not pdfs:
         # 放行旗標也不能寫出一份空清單：那是把「沒量到」寫成「歸零」。
         print("⚠️  掃描結果 0 筆 PDF——不覆寫現有 inventory（未取得 ≠ 0）")
+        return pdfs, False
+
+    # 🔴 **覆寫之前先用同一份判準驗自己**（2026-12-14 第四輪外部審查）。
+    # 原本只有讀取端在驗，於是產生端可以寫出一份「讀取端等一下會整份拒絕」的清單：
+    # 實測把正式 43,925 筆的最後一筆 name 改成 None，`scan_and_save` 照樣 saved=True、
+    # 覆寫掉舊清單，然後趨勢那端印「清單不可用、這一輪不算月度趨勢」——
+    # 舊清單已經沒了，而排程拿到的仍是成功。寧可留著舊的，也不要換上一份不能用的。
+    problem = inventory_problem({'pdfs': pdfs})
+    if problem:
+        print(f"⚠️  掃描結果不可用（{problem}）——不覆寫現有 inventory")
         return pdfs, False
     return pdfs, save_pdf_inventory(pdfs, path=path)

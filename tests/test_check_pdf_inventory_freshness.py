@@ -207,6 +207,47 @@ class TestTheContentMustBeUsable:
         assert level == 'ok' and '2 筆' in msg
 
 
+    def test_a_list_valued_drive_id_is_refused(self, tmp_path):
+        """消費端拿 `(drive_id, folder_name)` 當 dict 鍵——list 不可雜湊，會 TypeError。"""
+        level, msg = self._fresh(
+            tmp_path,
+            {'last_scan': '2026-12-14T06:00:00',
+             'pdfs': [{'name': 'a.pdf', 'folder_name': '110建字第0001號', 'drive_id': []}]},
+            't1.json')
+        assert level == 'error' and 'drive_id' in msg
+
+    def test_a_numeric_modified_time_is_refused(self, tmp_path):
+        """候選分析取 `modified[:10]`——數字不能切片。"""
+        level, msg = self._fresh(
+            tmp_path,
+            {'last_scan': '2026-12-14T06:00:00',
+             'pdfs': [{'name': 'a.pdf', 'folder_name': '110建字第0001號',
+                       'modifiedTime': 1}]},
+            't2.json')
+        assert level == 'error' and 'modifiedTime' in msg
+
+    def test_those_fields_may_be_absent(self, tmp_path):
+        """單一硬碟的紀錄沒有 drive_id，正式那兩份清單也沒有——不可以因此誤傷。"""
+        level, msg = self._fresh(
+            tmp_path,
+            {'last_scan': '2026-12-14T06:00:00',
+             'pdfs': [{'name': 'a-2026-11-01.pdf', 'folder_name': '110建字第0001號'}]},
+            't3.json')
+        assert level == 'ok', msg
+
+    def test_the_consumers_really_crash_on_those_types(self):
+        """釘住「為什麼這兩個要驗」：不是潔癖，是真的會炸。"""
+        from geobingan_sync.analyze_decline import find_decline_candidates
+        with pytest.raises(TypeError):
+            find_decline_candidates(
+                [{'name': 'a-2026-08-01.pdf', 'folder_name': '110建字第0001號',
+                  'drive_id': []}], 2026, 11)
+        with pytest.raises(TypeError):
+            find_decline_candidates(
+                [{'name': 'a-2026-08-01.pdf', 'folder_name': '110建字第0001號',
+                  'modifiedTime': 1}], 2026, 11)
+
+
 class TestTheElementsMustBeUsableToo:
     """🔴 2026-12-14 第二輪外部審查：結構驗證原本停在最外層。
 
@@ -331,3 +372,16 @@ class TestTheLegacyFallbackIsValidatedToo:
         from geobingan_sync.steps.weekly_snapshot import _bin_pdfs_by_report_month
         with pytest.raises(AttributeError):
             _bin_pdfs_by_report_month([{'name': None, 'folder_name': 'x'}])
+
+    def test_a_malformed_legacy_file_does_not_crash(self, tmp_path, monkeypatch):
+        """legacy 檔是 `[]`／`null`／`{"cache": [1]}` 時，驗證前就 .get() 會炸（minor）。"""
+        from geobingan_sync import analyze_decline
+        from geobingan_sync.steps import weekly_snapshot
+        for shape in ([], None, {'cache': [1]}, {'cache': 'nope'}):
+            inv, legacy = self._broken(tmp_path, shape)
+            monkeypatch.setattr(analyze_decline, 'PDF_INVENTORY_FILE', inv)
+            monkeypatch.setattr(analyze_decline, 'DRIVE_CACHE_FILE', legacy)
+            assert analyze_decline.load_pdfs() is None, shape
+            monkeypatch.setattr(weekly_snapshot, 'PDF_INVENTORY_FILE', str(inv))
+            monkeypatch.setattr(weekly_snapshot, 'DRIVE_CACHE_FILE', str(legacy))
+            assert weekly_snapshot._load_pdf_inventory() == [], shape

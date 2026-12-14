@@ -526,6 +526,75 @@ class TestAStaleListIsNotUsedForTheTrend:
         refresh_pdf_inventory.main(['--allow-empty-drive', 'newcity'])
         assert seen == {'allow_empty_drives': ['newcity']}
 
+    def test_an_unreadable_inventory_blocks_release(self, tmp_path, monkeypatch, capsys):
+        """🔴 2026-12-14 第四輪外部審查：**清單損毀時反而最容易放行**。
+
+        `drives_with_existing_records()` 讀不到就回 `(set(), False)`，而呼叫端把它
+        讀成「確認沒有既有資料」。實測（Codex）：把正式 43,925 筆分流、11 月的 690 筆
+        分給 B，清單可讀時 saved=False，清單損毀時 saved=True、只剩 43,235 筆，
+        健檢回 ok、趨勢印「2026-11 = 0、下滑 100%」。
+        「讀不到」和「確認沒有」必須分開——沒查過不算通過。
+        """
+        inv = tmp_path / 'pdf_inventory.json'
+        inv.write_text('{ not json', encoding='utf-8')
+        monkeypatch.setattr(drive_inventory, 'PDF_INVENTORY_FILE', str(inv))
+        monkeypatch.setattr(drive_inventory, 'get_drive_service', lambda: object())
+        monkeypatch.setattr(drive_inventory, 'list_all_folders', lambda s, d: [])
+        monkeypatch.setattr(drive_inventory, 'list_all_pdfs_with_folder_info',
+                            lambda s, f, d: [{'name': 'a.pdf',
+                                              'folder_name': '110建字第0001號'}]
+                            if d == 'taipei' else [])
+        pdfs, saved = drive_inventory.scan_and_save(
+            drive_ids=['taipei', 'newcity'], allow_empty_drives=['newcity'])
+        assert saved is False
+        assert '讀不到或內容不可用' in capsys.readouterr().out
+
+    def test_attribution_distinguishes_unknown_from_none(self, tmp_path):
+        """三種狀態要分得開：確認沒有、無法歸屬、問不準。"""
+        f = tmp_path / 'inv.json'
+        import json as _json
+
+        f.write_text(_json.dumps({'pdfs': [
+            {'name': 'a.pdf', 'folder_name': 'x', 'drive_id': 'taipei'}]}), encoding='utf-8')
+        assert drive_inventory.drives_with_existing_records(str(f)) == ({'taipei'}, False, True)
+
+        f.write_text(_json.dumps({'pdfs': [{'name': 'a.pdf', 'folder_name': 'x'}]}),
+                     encoding='utf-8')
+        assert drive_inventory.drives_with_existing_records(str(f)) == (set(), True, True)
+
+        f.write_text('{ not json', encoding='utf-8')
+        assert drive_inventory.drives_with_existing_records(str(f)) == (set(), False, False)
+
+        f.write_text(_json.dumps({'pdfs': [None]}), encoding='utf-8')
+        assert drive_inventory.drives_with_existing_records(str(f)) == (set(), False, False)
+
+        # 檔案不存在＝第一次掃描，沒有東西會被弄丟，算「問得準」
+        assert drive_inventory.drives_with_existing_records(
+            str(tmp_path / 'nope.json')) == (set(), False, True)
+
+    def test_the_producer_refuses_to_publish_a_list_it_knows_is_broken(self, tmp_path,
+                                                                      monkeypatch, capsys):
+        """🔴 第四輪審查：原本只有讀取端在驗，產生端照樣覆寫。
+
+        實測（Codex）：把正式 43,925 筆的最後一筆 name 改成 None，`scan_and_save`
+        仍 saved=True、蓋掉舊清單，然後趨勢那端才印「清單不可用」——舊的已經沒了，
+        而排程拿到的仍是成功。
+        """
+        inv = tmp_path / 'pdf_inventory.json'
+        inv.write_text('{"last_scan": "2026-12-01T10:00:00", "pdfs": '
+                       '[{"name": "old.pdf", "folder_name": "110建字第0001號"}]}',
+                       encoding='utf-8')
+        monkeypatch.setattr(drive_inventory, 'PDF_INVENTORY_FILE', str(inv))
+        monkeypatch.setattr(drive_inventory, 'get_drive_service', lambda: object())
+        monkeypatch.setattr(drive_inventory, 'list_all_folders', lambda s, d: [])
+        monkeypatch.setattr(drive_inventory, 'list_all_pdfs_with_folder_info',
+                            lambda s, f, d: [{'name': 'ok.pdf', 'folder_name': '110建字第0001號'},
+                                             {'name': None, 'folder_name': '110建字第0002號'}])
+        pdfs, saved = drive_inventory.scan_and_save(drive_ids=['taipei'])
+        assert saved is False
+        assert 'old.pdf' in inv.read_text(encoding='utf-8'), '舊清單被一份不能用的蓋掉了'
+        assert '掃描結果不可用' in capsys.readouterr().out
+
     def test_the_v2_gate_is_never_consulted(self, monkeypatch):
         """這一步從頭到尾不問 v2 能不能用。問了就有機會被擋。"""
         import geobingan_sync.v2_guard as guard

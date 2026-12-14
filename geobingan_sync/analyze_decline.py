@@ -186,7 +186,10 @@ def load_pdfs() -> Optional[list]:
     except (json.JSONDecodeError, IOError):
         return None
     from geobingan_sync.drive_inventory import inventory_problem
-    cached = {'pdfs': (legacy.get('cache') or {}).get('pdfs')}
+    # legacy 檔本身可能是 `[]`／`null`／`{"cache": [1]}`——驗證**之前**就 .get()
+    # 會丟 AttributeError（2026-12-14 第四輪外部審查，minor）。
+    cache = legacy.get('cache') if isinstance(legacy, dict) else None
+    cached = {'pdfs': cache.get('pdfs') if isinstance(cache, dict) else None}
     problem = inventory_problem(cached)
     if problem:
         print(f"⚠️  legacy 快取也不可用（{problem}）——不做衰退分析")
