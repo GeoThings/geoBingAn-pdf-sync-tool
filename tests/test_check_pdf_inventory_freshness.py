@@ -1,0 +1,126 @@
+"""「清單沒更新」這件事本身要有燈，不可以只從另一個出口冒出來。
+
+2026-10-02 到 2026-12-14，`state/pdf_inventory.json` 凍結了 74 天，而健檢 13 項
+沒有任何一項會說這件事。它唯一的出口是月度趨勢那則
+「2026-11 監測報告下滑 100%（0 份）」——一個看起來像真訊號的假警報，
+晨報還照它誤列過兩次待辦（slayer 2026-12-13，ClickUp z956jf7zrd）。
+
+判準刻意是**相對的**（清單的 last_scan vs 同步的 last_run），不是絕對天數：
+  * 只看絕對天數 → 過年連假整週沒跑是正常的，卻會誤報；
+  * 而「同步天天在跑、清單天天不動」這種真故障，要等兩週才亮。
+要抓的形狀就是後者，那正是這次的樣子。
+"""
+import json
+import os
+import sys
+from datetime import datetime
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import health_check
+
+NOW = datetime(2026, 12, 14, 8, 13)
+
+
+def _inv(tmp_path, last_scan, count=2, name='pdf_inventory.json'):
+    p = tmp_path / name
+    p.write_text(json.dumps({
+        'last_scan': last_scan,
+        'pdfs': [{'id': f'p{i}'} for i in range(count)],
+    }), encoding='utf-8')
+    return str(p)
+
+
+def _sync(tmp_path, last_run, name='sync_status.json'):
+    p = tmp_path / name
+    p.write_text(json.dumps({'last_run': last_run}), encoding='utf-8')
+    return str(p)
+
+
+class TestTheRealDefect:
+
+    def test_the_2026_12_14_state_is_an_error(self, tmp_path):
+        """正式環境當天的實際數字：清單 10/01 12:09、同步跑到 12/11。"""
+        level, msg = health_check.check_pdf_inventory_freshness(
+            inventory_path=_inv(tmp_path, '2026-10-01T12:09:00', count=39551),
+            sync_path=_sync(tmp_path, '2026-12-11T10:00:05'),
+            now=NOW)
+        assert level == 'error'
+        assert '2026-10-01' in msg and '2026-12-11' in msg
+        assert '未取得 ≠ 0' in msg, '要講清楚這是量不到，不是真的 0'
+
+    def test_it_names_how_far_behind(self, tmp_path):
+        level, msg = health_check.check_pdf_inventory_freshness(
+            inventory_path=_inv(tmp_path, '2026-10-01T12:09:00'),
+            sync_path=_sync(tmp_path, '2026-12-11T10:00:05'), now=NOW)
+        assert '71 天' in msg, f'要報落後幾天，實際訊息：{msg}'
+
+
+class TestNormalOperation:
+
+    def test_a_scan_from_the_last_round_is_ok(self, tmp_path):
+        """健檢 08:00 比同步 10:00 早，所以正常情況看到的是上一輪的掃描。"""
+        level, msg = health_check.check_pdf_inventory_freshness(
+            inventory_path=_inv(tmp_path, '2026-12-11T10:02:00'),
+            sync_path=_sync(tmp_path, '2026-12-11T10:00:05'), now=NOW)
+        assert level == 'ok', msg
+        assert '2 筆' in msg
+
+    def test_a_long_weekend_does_not_fire(self, tmp_path):
+        """連假整週沒跑：清單舊，但同步也一樣舊——這不是清單的問題。"""
+        level, msg = health_check.check_pdf_inventory_freshness(
+            inventory_path=_inv(tmp_path, '2026-12-04T10:02:00'),
+            sync_path=_sync(tmp_path, '2026-12-04T10:00:05'), now=NOW)
+        assert level == 'ok', msg
+
+    def test_the_boundary_is_three_days(self, tmp_path):
+        """週一早上看到的是上週五那次掃描（約 2.9 天），不可以亮。"""
+        just_inside = health_check.check_pdf_inventory_freshness(
+            inventory_path=_inv(tmp_path, '2026-12-11T10:02:00', name='a.json'),
+            sync_path=_sync(tmp_path, '2026-12-14T10:00:05', name='sa.json'), now=NOW)
+        assert just_inside[0] == 'ok', just_inside[1]
+
+        just_outside = health_check.check_pdf_inventory_freshness(
+            inventory_path=_inv(tmp_path, '2026-12-10T10:02:00', name='b.json'),
+            sync_path=_sync(tmp_path, '2026-12-14T10:00:05', name='sb.json'), now=NOW)
+        assert just_outside[0] == 'error', just_outside[1]
+
+
+class TestMissingAndUnreadable:
+
+    def test_a_missing_list_is_an_error_that_says_what_to_run(self, tmp_path):
+        level, msg = health_check.check_pdf_inventory_freshness(
+            inventory_path=str(tmp_path / 'nope.json'),
+            sync_path=_sync(tmp_path, '2026-12-11T10:00:05'), now=NOW)
+        assert level == 'error'
+        assert 'refresh_pdf_inventory' in msg, '要講怎麼動手'
+
+    def test_a_corrupt_list_is_an_error_not_a_green_light(self, tmp_path):
+        p = tmp_path / 'bad.json'
+        p.write_text('{ not json', encoding='utf-8')
+        level, msg = health_check.check_pdf_inventory_freshness(
+            inventory_path=str(p), sync_path=_sync(tmp_path, '2026-12-11T10:00:05'), now=NOW)
+        assert level == 'error' and '讀取失敗' in msg
+
+    def test_an_unreadable_sync_status_falls_back_to_the_absolute_window(self, tmp_path):
+        """同步狀態讀不到是「同步狀態」那一項的事，這裡不可以因此變綠。"""
+        level, msg = health_check.check_pdf_inventory_freshness(
+            inventory_path=_inv(tmp_path, '2026-10-01T12:09:00'),
+            sync_path=str(tmp_path / 'missing.json'), now=NOW)
+        assert level == 'warning' and '74 天' in msg
+
+    def test_a_stale_list_with_a_stale_sync_is_only_a_warning(self, tmp_path):
+        """兩個都停了：主因是同步，不要兩盞燈講同一件事。"""
+        level, msg = health_check.check_pdf_inventory_freshness(
+            inventory_path=_inv(tmp_path, '2026-10-01T12:09:00'),
+            sync_path=_sync(tmp_path, '2026-10-01T10:00:05'), now=NOW)
+        assert level == 'warning'
+        assert '同步狀態' in msg, '要把人指去真正的那一項'
+
+
+def test_it_is_registered_in_the_default_checks():
+    names = [n for n, _ in health_check.DEFAULT_CHECKS]
+    assert '雲端硬碟清單' in names
+    fn = dict(health_check.DEFAULT_CHECKS)['雲端硬碟清單']
+    assert fn is health_check.check_pdf_inventory_freshness

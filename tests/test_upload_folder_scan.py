@@ -1,4 +1,4 @@
-"""Tests for upload_pdfs 資料夾掃描完整性。
+"""Tests for drive_inventory 資料夾掃描完整性。
 
 背景：Drive 資料夾數超過單次 API 上限 1000 後，未翻頁的列表被靜默截斷
 （1758 → 1000），截斷資料夾內的 PDF 又被 folder lookup 靜默丟棄，
@@ -10,8 +10,12 @@ import sys
 import os
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from geobingan_sync.steps import upload_pdfs
-from geobingan_sync.steps.upload_pdfs import list_all_folders, list_all_pdfs_with_folder_info
+from geobingan_sync import drive_inventory
+from geobingan_sync.drive_inventory import list_all_folders, list_all_pdfs_with_folder_info
+
+#: 掃描函式不再讀模組全域的 SHARED_DRIVE_ID，呼叫端一律明寫（見 drive_inventory
+#: 的模組說明：上傳那一支會用 `global` 覆寫成 city 的值）。
+DRIVE_ID = 'drive-under-test'
 
 
 class _FakeFilesApi:
@@ -53,7 +57,7 @@ def test_list_all_folders_follows_pagination():
     }
     svc = _FakeService([page1, page2])
 
-    folders = list_all_folders(svc)
+    folders = list_all_folders(svc, DRIVE_ID)
 
     assert len(folders) == 1758
     assert folders[0]['id'] == 'f0'
@@ -65,7 +69,7 @@ def test_list_all_folders_follows_pagination():
 
 def test_list_all_folders_single_page():
     svc = _FakeService([{'files': [{'id': 'a', 'name': 'A'}]}])
-    folders = list_all_folders(svc)
+    folders = list_all_folders(svc, DRIVE_ID)
     assert len(folders) == 1
     assert len(svc._files.calls) == 1
 
@@ -84,7 +88,7 @@ def test_unmatched_parent_pdfs_are_reported(capsys):
     }
     svc = _FakeService([pdf_page])
 
-    result = list_all_pdfs_with_folder_info(svc, folders)
+    result = list_all_pdfs_with_folder_info(svc, folders, DRIVE_ID)
 
     assert [p['name'] for p in result] == ['in-scope.pdf']
     out = capsys.readouterr().out
@@ -126,7 +130,7 @@ def test_fallback_resets_unmatched_counters(capsys):
     svc = _FakeService([])
     svc._files = _FailingThenFallbackApi([batch_page1, fallback_page])
 
-    result = list_all_pdfs_with_folder_info(svc, folders)
+    result = list_all_pdfs_with_folder_info(svc, folders, DRIVE_ID)
 
     assert [p['name'] for p in result] == ['recovered.pdf']
     out = capsys.readouterr().out
@@ -145,7 +149,7 @@ def test_all_parents_matched_no_warning(capsys):
     }
     svc = _FakeService([pdf_page])
 
-    result = list_all_pdfs_with_folder_info(svc, folders)
+    result = list_all_pdfs_with_folder_info(svc, folders, DRIVE_ID)
 
     assert len(result) == 1
     assert 'parent 資料夾不在資料夾列表中' not in capsys.readouterr().out

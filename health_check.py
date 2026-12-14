@@ -31,24 +31,12 @@ load_dotenv()
 
 
 #: 刻意沒有檢查。不是 `ok`（那是假綠燈），也不是問題（那會變成永遠亮著的紅燈）。
+#:
+#: 2026-12-14 起**暫時沒有任何檢查會回這個值**：唯一的生產者是「解析積壓」，
+#: 而那一項已經隨 v2 一起拿掉。渲染與告警狀態機這一側刻意留著——它們是共用
+#: 基礎設施（`alert_state` 有自己的測試），而「量不到」這個狀態一定會再出現：
+#: 下一次就是「JWT Token」那一項退場的時候（理由見 `DEFAULT_CHECKS` 的註解）。
 SKIP = 'skip'
-
-#: reason 的預設值不能用 None——None 要留給「v2 可用」這個答案，否則測試注入不了
-#: 健康的那一面（`v2_guard` 第一版就是這樣寫壞的，見那支的註解）。
-_COMPUTE = object()
-
-
-def v2_reason(reason=_COMPUTE):
-    """v2（riskmap.today）的資料能不能信：None＝可以，字串＝不能、字串就是理由。
-
-    判準**不在這裡重寫一份**——直接問 `v2_guard`，那是 PR #125 放在產物邊界的
-    同一條規則。健檢自己抄一份的話，兩邊會在不同的時間點改變主意（這就是 #126
-    那個「30 天」抄成四份的毛病）。
-    """
-    if reason is _COMPUTE:
-        from geobingan_sync.v2_guard import v2_unusable_reason
-        return v2_unusable_reason()
-    return reason
 
 
 def check_token():
@@ -76,31 +64,6 @@ def check_token():
         return 'error', f'Token 檢查失敗: {e}'
 
 
-def check_pause():
-    """偵測 .pause_upload 旗標並提醒暫停時長（stale-pause guard，呼應 #57 silent lock）。
-
-    超過檔名日期窗就升級 error：`upload_pdfs` 只挑窗內的報告，暫停超過此窗、
-    恢復時落窗外的那些會被**靜默漏掉**（去重靠上傳歷史，不會自己補回來），
-    須 `--catchup-days N` 補掃。
-
-    門檻**從 `upload_pdfs.FILENAME_DATE_CUTOFF_DAYS` 讀**，不在這裡抄一份數字：
-    這支檢查存在的唯一目的就是「暫停超過那個窗要警告」，抄一份的話，窗改了之後
-    它會在錯的時間點亮或不亮，而它是唯一會提醒「恢復時要補掃」的地方
-    （2026-10-27：同一個 30 原本硬寫在兩個檔案共四處）。
-    """
-    from geobingan_sync.steps.upload_pdfs import FILENAME_DATE_CUTOFF_DAYS as cutoff
-    flag = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.pause_upload')
-    if not os.path.exists(flag):
-        return 'ok', '上傳未暫停'
-    days = (time.time() - os.path.getmtime(flag)) / 86400
-    base = f'上傳已暫停 {days:.1f} 天（.pause_upload；恢復：rm .pause_upload）'
-    if days >= cutoff:
-        return 'error', (
-            f'{base}；⚠️ 已超過 {cutoff} 天檔名窗，恢復時須 '
-            f'python3 -m geobingan_sync.steps.upload_pdfs --catchup-days N 補掃避免漏報告')
-    return 'warning', base
-
-
 def check_disk():
     """檢查磁碟空間"""
     usage = shutil.disk_usage('/')
@@ -113,6 +76,8 @@ def check_disk():
 
 #: 模組常數而非寫死字串，測試才擋得住（否則檢查結果會取決於本機有沒有這個檔）
 SYNC_STATUS_FILE = './state/sync_status.json'
+#: 雲端硬碟 PDF 清單的位置向產生端要，不在這裡抄一份（#126）。
+from geobingan_sync.drive_inventory import PDF_INVENTORY_FILE      # noqa: E402
 SYNC_STALE_DAYS = 10              # check_last_sync 超過這個天數才報同步停擺
 
 
@@ -152,141 +117,6 @@ def check_last_sync(path=None, now=None):
                       f'排程日 {wd["runs"]} 輪、成功 {wd["success"]}')
     except Exception as e:
         return 'warning', f'讀取狀態失敗: {e}'
-
-
-def check_api():
-    """檢查 API 可用性"""
-    import requests
-    try:
-        r = requests.get('https://riskmap.today/api/', timeout=10)
-        if r.status_code < 500:
-            return 'ok', f'API 正常（{r.status_code}）'
-        return 'warning', f'API 回應異常（{r.status_code}）'
-    except Exception as e:
-        return 'error', f'API 無法連線: {e}'
-
-
-STALE_HOURS = 6
-ANCIENT_HOURS = 24 * 7   # 超過 7 天視為陳年積壓，不驅動燈號
-MAX_PAGES = 5            # 每種狀態最多掃 5 頁 × 200
-
-
-def _api_token():
-    """取得可用 JWT（過期則用 refresh token 換發，並寫回 .env，與 match_permits 相同作法）。"""
-    from geobingan_sync.jwt_auth import get_valid_token
-    from geobingan_sync import config
-    token, was_refreshed, new_refresh = get_valid_token(config.JWT_TOKEN, config.REFRESH_TOKEN,
-                                                        config.GEOBINGAN_REFRESH_URL)
-    if was_refreshed and token:
-        try:
-            config.update_jwt_token(token, new_refresh)
-        except Exception:
-            pass
-    return token
-
-
-def count_stale_reports(pages, now, stale_hours=STALE_HOURS, ancient_hours=ANCIENT_HOURS):
-    """純函式：pages 為 API 回傳的 results 列表們。
-
-    回 dict：total、recent（stale_hours ≤ 年齡 < ancient_hours，該跑完卻沒跑＝新事故訊號）、
-    ancient（≥ ancient_hours 的陳年積壓，只註記不驅動燈號，否則舊帳會讓告警永遠紅燈、
-    蓋掉新事故）、recent_oldest_h。
-    """
-    from datetime import timezone
-    out = {'total': 0, 'recent': 0, 'ancient': 0, 'recent_oldest_h': 0.0}
-    for results in pages:
-        for r in results:
-            out['total'] += 1
-            ts = r.get('updated_at') or r.get('created_at')
-            if not ts:
-                continue
-            try:
-                t = datetime.fromisoformat(ts.replace('Z', '+00:00'))
-            except ValueError:
-                continue
-            if t.tzinfo is None:
-                t = t.replace(tzinfo=timezone.utc)
-            hours = (now - t).total_seconds() / 3600
-            if hours >= ancient_hours:
-                out['ancient'] += 1
-            elif hours >= stale_hours:
-                out['recent'] += 1
-                out['recent_oldest_h'] = max(out['recent_oldest_h'], hours)
-    return out
-
-
-def check_parse_backlog(now=None, reason=_COMPUTE):
-    """後端解析積壓：近 7 天內卡住 ≥6h 的報告 → 告警（對應 9/14 事故：預算爆掉後 116 份卡一整天沒人知）。
-
-    燈號只看「近期停滯」：error＝≥20 份或最舊 ≥24h；warning＝1–19 份；ok＝0。
-    陳年積壓（>7 天）只在訊息註記，避免舊帳讓告警永遠紅燈、蓋掉新事故。
-    掃描上限 MAX_PAGES×200，達上限標「≥」。API/認證失敗只回 warning（token 到期另有 check_token）。
-
-    **v2 不可用時不查**（2026-11-09）：沒有可用的 refresh token 就換不到 JWT，這支
-    只會拿到 401，然後每天報一次「解析積壓檢查失敗: 401」——10/31 到 11/09 連報
-    10 天。那既不是「積壓正常」也不是「積壓出事」，是**量不到**，所以回 `SKIP`：
-    報告裡看得到、但不算問題、也不通知（未取得 ≠ 0）。
-    擋在**發請求之前**：對著一台沒有憑證可用、而且即將關掉的主機每天打兩輪 10 頁，
-    只會換來逾時。判準向 `v2_guard` 要，不在這裡抄一份。
-    """
-    reason = v2_reason(reason)
-    if reason:
-        return SKIP, f'{reason}——沒有可用憑證就量不到積壓（未取得 ≠ 0）'
-    import requests
-    from datetime import timezone
-    from geobingan_sync.config import GEOBINGAN_BASE_URL
-    try:
-        token = _api_token()
-        if not token:
-            return 'warning', '解析積壓檢查略過：無可用 JWT'
-        base = GEOBINGAN_BASE_URL.rstrip('/')
-        h = {'Authorization': f'Bearer {token}'}
-        pages, capped = [], False
-        for status in ('pending', 'processing'):
-            url = f'{base}/api/reports/construction-reports/?parse_status={status}&page_size=200'
-            for i in range(MAX_PAGES):
-                resp = requests.get(url, headers=h, timeout=20)
-                resp.raise_for_status()                      # 401/500 不可變成假綠燈（review P2）
-                d = resp.json()
-                if not isinstance(d, dict) or not isinstance(d.get('results'), list):
-                    raise ValueError(f'backlog 回應格式異常: {str(d)[:120]}')
-                pages.append(d['results'])
-                url = d.get('next')
-                if not url:
-                    break
-                if i == MAX_PAGES - 1:
-                    capped = True
-        now = now or datetime.now(timezone.utc)
-        c = count_stale_reports(pages, now)
-        ge = '≥' if capped else ''
-        note = f'；另有陳年積壓 {ge}{c["ancient"]} 份（>{ANCIENT_HOURS // 24} 天，未計入燈號）' if c['ancient'] else ''
-        if c['recent'] == 0:
-            return 'ok', f'近期解析佇列正常（未完成共 {ge}{c["total"]}{note}）'
-        msg = (f'{c["recent"]} 份近期解析停滯 ≥{STALE_HOURS}h（最舊 {c["recent_oldest_h"]:.0f}h）'
-               f'— 疑 worker 停擺或 OpenAI 預算上限，請查 PROD-348 類狀況{note}')
-        level = 'error' if (c['recent'] >= 20 or c['recent_oldest_h'] >= 24) else 'warning'
-        return level, msg
-    except Exception as e:
-        return 'warning', f'解析積壓檢查失敗: {e}'
-
-
-def check_budget(path=None):
-    """今日解析估算成本 vs DAILY_BUDGET_USD：≥70% warning、≥90% error。path 可注入供測試。
-
-    今日消耗＝上傳＋手動 retry-parse（兩者吃同一份後端日額度）。
-    """
-    from geobingan_sync.budget import DailyBudget, budget_level
-    from geobingan_sync.config import COST_PER_REPORT_USD, DAILY_BUDGET_USD
-    try:
-        m = DailyBudget(path=path, cost_per_report=COST_PER_REPORT_USD).load()
-        level, ratio = budget_level(float(m.get('est_usd', 0)), DAILY_BUDGET_USD)
-        msg = (f"今日({m['day']}) 上傳 {m['uploaded']}＋重推 {m['retried']} ＝ {m['units']} 份 "
-               f"≈ US${float(m.get('est_usd', 0)):.2f} / 日上限 US${DAILY_BUDGET_USD:.0f}（{ratio:.0%}）")
-        if level != 'ok':
-            msg += '；今日額度將盡，上傳會被自動裁切，明日重置'
-        return level, msg
-    except Exception as e:
-        return 'warning', f'預算檢查失敗: {e}'
 
 
 DEATH_WINDOW_DAYS = 7
@@ -585,9 +415,6 @@ def check_launchd_jobs():
 
 #: 被檢查對象的 DNS 只等這麼久。等它只是為了避開 post-wake 的 DNS race，
 #: 不值得每天拿整份預算去等一台可能已經關掉的主機。
-MEASURED_DNS_TIMEOUT = 20.0
-
-
 def alert_channel_hosts():
     """**送得出告警的通道** host。只有這一群能決定「網路就緒」。"""
     from geobingan_sync import config
@@ -599,71 +426,46 @@ def alert_channel_hosts():
     return hosts
 
 
-def measured_hosts():
-    """**被檢查的對象**（v2）。它不是告警通道，解不到只影響它自己那一項。"""
-    from urllib.parse import urlparse
-    from geobingan_sync import config
-    hosts = []
-    for url in (config.GEOBINGAN_BASE_URL, config.GEOBINGAN_API_URL):
-        host = urlparse(url or '').hostname
-        if host and host not in hosts:
-            hosts.append(host)
-    return hosts
-
-
 def alert_hosts():
-    """告警與 API 會用到的 host。從設定推導、不寫死——寫死會跟 .env 漂走。
+    """健檢會用到的 host。從設定推導、不寫死——寫死會跟 .env 漂走。
 
-    順序沿用舊版（先被檢查對象、再告警通道）。要分別判斷時用
-    `measured_hosts()` / `alert_channel_hosts()`——「網路就緒」**只看後者**。
+    2026-12-14 起這就等於 `alert_channel_hosts()`：原本還有一群「被檢查對象」
+    （`riskmap.today`，給「API 連線」與「解析積壓」用），那兩項已經隨 v2 一起
+    拿掉，於是健檢不再對 v2 發任何請求，也就沒有東西要等它的 DNS
+    （slayer 2026-10-26 在 ClickUp z956jf7zrd 指名要拿掉）。
     """
-    hosts = list(measured_hosts())
-    for h in alert_channel_hosts():
-        if h not in hosts:
-            hosts.append(h)
-    return hosts
+    return alert_channel_hosts()
 
 
-def wait_for_alert_network(timeout=90.0, hosts=None, wait=None,
-                           measured_timeout=MEASURED_DNS_TIMEOUT):
+def wait_for_alert_network(timeout=90.0, hosts=None, wait=None):
     """健檢開跑前先等 DNS 就緒，有上限。
 
     2026-10-19 08:00:35 那輪（post-sleep）`riskmap.today` 與 `api.clickup.com` 全
-    解不到，於是**檢查本身**（API 連線、解析積壓）與**告警通道**（Email、ClickUp）
-    一起失敗——9 個問題一個都沒送出。同步那支早就有 network_ready 這道阻塞閘門，
-    健檢沒有，所以這裡重用同一個等待函式，不另外寫一套門檻。
+    解不到，於是**檢查本身**與**告警通道**（Email、ClickUp）一起失敗——9 個問題
+    一個都沒送出。同步那支早就有 network_ready 這道阻塞閘門，健檢沒有，所以這裡
+    重用同一個等待函式，不另外寫一套門檻。
 
     逾時只回報、不中止：後面的檢查各自有錯誤處理，而送不出去的告警會進待送佇列。
 
-    **「就緒」只由告警通道決定**（2026-11-09）：舊版把被檢查對象（riskmap.today）
-    和通道（ClickUp、SMTP）放進同一份清單，而 `ready` 要求全部解析成功。v2 關站
-    之後那台主機永遠解不到，於是每天都會印「檢查與告警可能失敗」——而事實是告警
-    一直送得出去。一盞永遠亮的燈會蓋掉**真的**通道故障，所以兩群分開等、分開報：
-    通道決定 `ready`，被檢查對象只影響它自己那一項（API 連線），而且另給一份較短
-    的預算，不必每天為一台關掉的主機等滿 90 秒。
-
-    傳 `hosts` 進來時沿用舊語意（全部當成通道），呼叫端自己決定要等誰。
+    **「就緒」只由告警通道決定**（2026-11-09 分成兩群；2026-12-14 只剩這一群）：
+    當初分群是因為把被檢查對象（riskmap.today）和通道放在同一份清單裡，而 `ready`
+    要求全部解析成功——v2 關站後那台主機永遠解不到，於是每天都會印「檢查與告警
+    可能失敗」，而事實是告警一直送得出去。一盞永遠亮的燈會蓋掉**真的**通道故障。
+    現在健檢只剩通道要等，所以第二群連同它那份較短的預算一起移除，而不是留一個
+    永遠空的清單在那裡——空清單讀起來像「還沒設定」，不像「刻意不需要」。
     """
     from geobingan_sync.steps.network_ready import wait_for_dns
     wait = wait or wait_for_dns
-    channels, measured = (list(hosts), []) if hosts is not None else \
-                         (alert_channel_hosts(), measured_hosts())
-    if not channels and not measured:
+    channels = list(hosts) if hosts is not None else alert_channel_hosts()
+    if not channels:
         return True, []
 
-    ready, unresolved = wait(channels, timeout=timeout) if channels else (True, [])
-    if channels:
-        if ready:
-            print(f"  🌐 告警通道就緒（{len(channels)} 個 host）")
-        else:
-            print(f"  ⚠️ 告警通道等待逾時（{timeout:.0f}s），仍無法解析: {', '.join(unresolved)}"
-                  f"——送不出去的告警會進待送佇列")
-    if measured:
-        m_ready, m_unresolved = wait(measured, timeout=min(measured_timeout, timeout))
-        if not m_ready:
-            unresolved = list(unresolved) + [h for h in m_unresolved if h not in unresolved]
-            print(f"  ℹ️ 被檢查對象仍無法解析: {', '.join(m_unresolved)}"
-                  f"——那是「API 連線」那一項要回答的事，不影響告警送達")
+    ready, unresolved = wait(channels, timeout=timeout)
+    if ready:
+        print(f"  🌐 告警通道就緒（{len(channels)} 個 host）")
+    else:
+        print(f"  ⚠️ 告警通道等待逾時（{timeout:.0f}s），仍無法解析: {', '.join(unresolved)}"
+              f"——送不出去的告警會進待送佇列")
     return ready, unresolved
 
 
@@ -697,16 +499,87 @@ def check_pending_alerts(pending=None, now=None):
     return level, f'{count} 則告警還沒送出去{age_txt}{tail}'
 
 
+#: 同步有跑、清單卻沒跟著更新，超過這個天數就是 error。2–3 天是正常的
+#: （健檢 08:00 比同步 10:00 早，週一早上看到的是上週五那次掃描）。
+INVENTORY_LAG_DAYS = 3
+#: 連同步本身都停了的情況：清單當然也舊。那是「同步狀態」那一項要回答的事，
+#: 這裡只降級成 warning，不要兩盞燈講同一件事。
+INVENTORY_STALE_DAYS = 14
+
+
+def check_pdf_inventory_freshness(inventory_path=None, sync_path=None, now=None):
+    """雲端硬碟 PDF 清單（`state/pdf_inventory.json`）有沒有跟著同步一起更新。
+
+    這一項是 2026-12-14 那個缺口的**關門人**：清單是月度監測趨勢告警唯一的資料
+    源，而寫它的程式碼原本長在 v2 的上傳步驟裡。`.pause_upload` 一加上去，清單
+    就凍結在 2026-10-01，整整 74 天沒有人發現——因為「清單沒更新」本身沒有任何
+    燈號，它只會從另一個出口冒出來：一則「2026-11 監測報告下滑 100%（0 份）」的
+    假警報（ClickUp z956jf7zrd）。
+
+    判準刻意是**相對的**：拿清單的 `last_scan` 和 `sync_status.json` 的
+    `last_run` 相比，而不是只看絕對天數。要抓的形狀是「同步有在跑、清單卻沒
+    更新」——那正是這次的樣子。只看絕對天數的話，過年連假那種整週沒跑的正常
+    情形會誤報，而同步天天跑、清單天天不動這種真故障反而要等兩週才亮。
+    """
+    from datetime import datetime as _dt
+    inventory_path = inventory_path or PDF_INVENTORY_FILE
+    sync_path = sync_path or SYNC_STATUS_FILE
+    now = now or _dt.now()
+
+    if not os.path.exists(inventory_path):
+        return 'error', (f'找不到 PDF 清單 {inventory_path}——月度監測趨勢沒有資料源，'
+                         f'請跑 python3 -m geobingan_sync.steps.refresh_pdf_inventory')
+    try:
+        with open(inventory_path, 'r', encoding='utf-8') as f:
+            inv = json.load(f)
+        scanned = _dt.fromisoformat(inv['last_scan'])
+        count = len(inv.get('pdfs') or [])
+    except Exception as e:                                          # noqa: BLE001
+        return 'error', f'PDF 清單讀取失敗: {e}——月度監測趨勢會拿不到資料'
+
+    age_days = (now - scanned).total_seconds() / 86400
+    base = f'清單 {scanned:%Y-%m-%d} 掃描、{count} 筆'
+
+    last_run = None
+    try:
+        with open(sync_path, 'r', encoding='utf-8') as f:
+            raw = (json.load(f).get('last_run') or '')
+        if raw:
+            last_run = _dt.fromisoformat(raw)
+    except Exception:                                               # noqa: BLE001
+        pass                      # 同步狀態讀不到是「同步狀態」那一項的事
+
+    if last_run is not None:
+        lag_days = (last_run - scanned).total_seconds() / 86400
+        if lag_days > INVENTORY_LAG_DAYS:
+            return 'error', (
+                f'{base}，但同步最近跑到 {last_run:%Y-%m-%d}——'
+                f'同步有在跑、清單卻落後 {lag_days:.0f} 天，'
+                f'月度監測趨勢正在拿舊資料算（未取得 ≠ 0）')
+
+    if age_days > INVENTORY_STALE_DAYS:
+        return 'warning', (f'{base}，已 {age_days:.0f} 天沒更新'
+                           f'——同步本身是否停擺見「同步狀態」那一項')
+    return 'ok', f'{base}（{age_days:.1f} 天前）'
+
+
+#: 收到告警的人要能把每一項對回 README，所以名稱就是這裡印出來的字串。
+#:
+#: 2026-12-14 拿掉四項（slayer 2026-10-26／12-13 於 ClickUp z956jf7zrd 指名）：
+#:   API 連線、解析積壓、解析預算、上傳暫停——全部只為 v2（riskmap.today）而存在，
+#:   v2 關站後它們不是變紅燈就是變成沒有意義的綠燈。拿掉之後健檢不再對 v2 發
+#:   任何請求（WAF 上也就不會再看到我們）。
+#:
+#: 「JWT Token」**刻意留著**，雖然卡上也點名了它：步驟 2.5／3／5 到現在仍然靠
+#: 這張 token 決定做不做，2026-12-14 10:00 那輪就是它過期才整輪記 partial。先拿
+#: 燈、不動那幾步，等於「沒有燈，但東西照樣停」。它要走，得跟那幾步一起走。
 DEFAULT_CHECKS = [
     ('JWT Token', check_token),
     ('磁碟空間', check_disk),
     ('同步狀態', check_last_sync),
-    ('API 連線', check_api),
     ('排程 Job', check_launchd_jobs),
-    ('上傳暫停', check_pause),
-    ('解析積壓', check_parse_backlog),
-    ('解析預算', check_budget),
     ('清單新鮮度', check_list_freshness),
+    ('雲端硬碟清單', check_pdf_inventory_freshness),
     ('來源資料夾', check_folder_deaths),
     ('未支援來源', check_unsupported_sources),
     ('同步錯誤', check_sync_errors),

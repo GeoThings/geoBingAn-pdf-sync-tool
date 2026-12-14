@@ -1,0 +1,220 @@
+"""雲端硬碟 PDF 清單不可以跟著 v2 的步驟一起停。
+
+🔴 2026-12-14 查到的缺口（ClickUp z956jf7zrd，slayer 12/13 追蹤）：
+
+`state/pdf_inventory.json` 是月度監測趨勢告警唯一的資料源，而寫它的程式碼原本
+長在 `steps/upload_pdfs.py` 的 `main()` 裡——也就是**步驟 2（上傳到 v2）**。
+2026-10-02 `.pause_upload` 一加上去，掃描就停了，清單凍結在 **2026-10-01 12:09**，
+整整 74 天。趨勢檢查本身又長在 `weekly_snapshot.main()` 的 v2 閘門後面。
+
+兩個毛病疊起來的後果不是「少一份檔案」，而是**假訊號**：清單裡 2026-10、2026-11
+都是 0，於是 12/07 那輪照 (8月691＋9月478＋10月0)/3≈390 的基準發出
+「2026-11 監測報告下滑 100%（0 份）」——而同一期間雲端硬碟每個平日都有 40 份
+以上新報告寫入。這是這個 repo 的老毛病第三次：**未取得 ≠ 0**。
+
+所以這一檔釘住四件事：
+  1. 掃描與落盤那支模組**碰不到 v2**（沒有 token、沒有 v2 設定、沒有 v2 host）。
+  2. 排程腳本裡那一步**不在任何 if 分支底下**——不吃 `$V2_SKIPPED`，也不吃
+     `$STEP1_FAILED`。放在任何會被關掉的步驟底下，都會再發生一次。
+  3. 清單這輪沒更新就**不要拿它算趨勢**（那正是 12/07 那則假警報的成因）。
+  4. 趨勢檢查只有**一個**呼叫端。兩個呼叫端＝兩份進度，遲早有一份漏掉。
+"""
+import io
+import os
+import re
+import sys
+import tokenize
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from geobingan_sync import drive_inventory
+from geobingan_sync.steps import refresh_pdf_inventory, weekly_snapshot
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPT = os.path.join(ROOT, 'run_weekly_sync.sh')
+
+
+def code_only(text: str) -> str:
+    """只留可執行的行（與 test_v2_gate.py 同一個理由：註解會讓斷言兩頭誤判）。"""
+    return '\n'.join(l for l in text.splitlines() if not l.lstrip().startswith('#'))
+
+
+def python_code_only(path: str) -> str:
+    """Python 版：註解**和 docstring** 都要拿掉。
+
+    只濾 `#` 開頭的行不夠——這幾支模組的 docstring 裡就寫著 `riskmap`、
+    `upload_pdfs`、`SHARED_DRIVE_ID`（那正是它們該寫的：為什麼搬家）。
+    拿字串去撞原始碼而不分程式與說明，兩個方向都會判錯。
+    """
+    out = []
+    prev = tokenize.NEWLINE
+    with open(path, 'rb') as f:
+        for tok in tokenize.tokenize(f.readline):
+            if tok.type == tokenize.COMMENT:
+                continue
+            if tok.type == tokenize.STRING and prev in (
+                    tokenize.NEWLINE, tokenize.NL, tokenize.INDENT,
+                    tokenize.DEDENT, tokenize.ENCODING):
+                continue                      # 語句開頭的字串＝docstring
+            if tok.type not in (tokenize.NL, tokenize.NEWLINE, tokenize.INDENT,
+                                tokenize.DEDENT, tokenize.ENCODING,
+                                tokenize.ENDMARKER):
+                out.append(tok.string)
+            prev = tok.type
+    return '\n'.join(out)
+
+
+# ---------- 1. 掃描那支碰不到 v2 ----------
+
+class TestTheScannerCannotTouchV2:
+
+    def test_the_module_names_no_v2_host_or_credential(self):
+        src = python_code_only(drive_inventory.__file__)
+        for forbidden in ('riskmap', 'v2_guard', 'JWT_TOKEN', 'REFRESH_TOKEN',
+                          'GEOBINGAN_API_URL', 'GEOBINGAN_REFRESH_URL'):
+            assert forbidden not in src, \
+                f'{forbidden} 又回到掃描模組裡了——它一回來，清單就會再跟著 v2 停一次'
+
+    def test_it_does_not_import_the_upload_step(self):
+        """反過來也要擋：上傳那支一匯入就讀 v2 設定、還會印認證訊息。"""
+        src = python_code_only(drive_inventory.__file__)
+        assert 'upload_pdfs' not in src
+
+    def test_the_upload_step_depends_on_the_scanner_not_the_other_way_round(self):
+        from geobingan_sync.steps import upload_pdfs
+        assert upload_pdfs.save_pdf_inventory is drive_inventory.save_pdf_inventory
+        assert upload_pdfs.list_all_folders is drive_inventory.list_all_folders
+
+    def test_the_drive_id_is_passed_in_not_read_from_a_global(self):
+        """上傳那支會用 `global SHARED_DRIVE_ID` 覆寫成 city 的值。
+
+        搬家後若掃描函式仍讀自己模組的全域，多城市會靜默掃到錯的 drive——
+        而「掃到錯的 drive」在輸出上長得跟「這個 drive 是空的」一模一樣。
+        """
+        import inspect
+        for fn in (drive_inventory.list_all_folders,
+                   drive_inventory.list_all_pdfs_with_folder_info):
+            assert 'shared_drive_id' in inspect.signature(fn).parameters, fn.__name__
+        # 模組層不准有這個名字：有的話，掃描函式遲早會「順手」讀它
+        assert not hasattr(drive_inventory, 'SHARED_DRIVE_ID')
+
+
+# ---------- 2. 排程腳本裡那一步不在任何分支底下 ----------
+
+def _depth_at(lines, needle):
+    """回傳含 needle 那一行所在的 if/case/loop 巢狀深度（0＝最外層）。"""
+    depth = 0
+    for line in lines:
+        stripped = line.strip()
+        if needle in line:
+            return depth
+        if re.match(r'^(if|case)\b', stripped) or re.match(r'^(for|while|until)\b', stripped):
+            depth += 1
+        elif re.match(r'^(fi|esac|done)\b', stripped):
+            depth -= 1
+    raise AssertionError(f'腳本裡找不到 {needle}')
+
+
+class TestTheStepIsNotGated:
+
+    def test_the_refresh_step_runs_at_the_top_level(self):
+        lines = code_only(open(SCRIPT, encoding='utf-8').read()).splitlines()
+        depth = _depth_at(lines, 'geobingan_sync.steps.refresh_pdf_inventory')
+        assert depth == 0, (
+            f'步驟 1.5 被包進第 {depth} 層分支裡了。它只要跟任何旗標綁在一起，'
+            '清單就會在那個旗標亮起來的時候再凍結一次（2026-10-02 就是這樣）。')
+
+    def test_it_comes_after_step_one_and_before_the_v2_gate(self):
+        code = code_only(open(SCRIPT, encoding='utf-8').read())
+        i_step1 = code.index('geobingan_sync.steps.sync_permits')
+        i_refresh = code.index('geobingan_sync.steps.refresh_pdf_inventory')
+        i_gate = code.index('STEP1_FAILED -ne 0')
+        i_upload = code.index('geobingan_sync.steps.upload_pdfs')
+        assert i_step1 < i_refresh < i_gate < i_upload, \
+            '順序要是「步驟 1 → 清單 → 依賴步驟的跳過判斷 → 上傳」'
+
+    def test_the_script_does_not_check_v2_before_refreshing(self):
+        """步驟 1 與步驟 1.5 之間不可以出現 v2 的判斷。"""
+        code = code_only(open(SCRIPT, encoding='utf-8').read())
+        between = code[code.index('geobingan_sync.steps.sync_permits'):
+                       code.index('geobingan_sync.steps.refresh_pdf_inventory')]
+        assert 'V2_SKIPPED' not in between and 'v2_usable' not in between
+
+
+# ---------- 3. 清單沒更新就不要算趨勢 ----------
+
+class TestAStaleListIsNotUsedForTheTrend:
+
+    def test_a_failed_scan_skips_the_trend_and_reports_it(self, monkeypatch):
+        monkeypatch.setattr(drive_inventory, 'scan_and_save',
+                            lambda *a, **k: ([{'id': 'p1'}], False))
+        called = []
+        monkeypatch.setattr(weekly_snapshot, 'check_monthly_activity_trend',
+                            lambda **k: called.append(k))
+        rc = refresh_pdf_inventory.main([])
+        assert rc == 1, '沒更新就不是成功'
+        assert called == [], '拿凍結的清單算出來的「下滑」就是 12/07 那則假警報'
+
+    def test_a_good_scan_runs_the_trend_with_notify(self, monkeypatch):
+        monkeypatch.setattr(drive_inventory, 'scan_and_save',
+                            lambda *a, **k: ([{'id': 'p1'}], True))
+        called = []
+        monkeypatch.setattr(weekly_snapshot, 'check_monthly_activity_trend',
+                            lambda **k: called.append(k))
+        assert refresh_pdf_inventory.main(['--notify']) == 0
+        assert called == [{'notify': True}]
+
+    def test_an_empty_scan_does_not_overwrite_the_only_copy(self, tmp_path, monkeypatch):
+        """掃到 0 筆是「沒量到」，不是「硬碟空了」。
+
+        覆蓋上去的話，月度趨勢會從「停更」變成「歸零」——那比停更更糟，因為
+        歸零看起來像一個真的訊號。
+        """
+        inv = tmp_path / 'pdf_inventory.json'
+        inv.write_text('{"last_scan": "2026-12-01T10:00:00", "pdfs": [{"id": "old"}]}',
+                       encoding='utf-8')
+        monkeypatch.setattr(drive_inventory, 'PDF_INVENTORY_FILE', str(inv))
+        monkeypatch.setattr(drive_inventory, 'get_drive_service', lambda: object())
+        monkeypatch.setattr(drive_inventory, 'list_all_folders', lambda s, d: [])
+        monkeypatch.setattr(drive_inventory, 'list_all_pdfs_with_folder_info',
+                            lambda s, f, d: [])
+
+        pdfs, saved = drive_inventory.scan_and_save(shared_drive_id='d')
+        assert (pdfs, saved) == ([], False)
+        assert 'old' in inv.read_text(encoding='utf-8'), '唯一一份清單被 0 筆蓋掉了'
+
+    def test_the_v2_gate_is_never_consulted(self, monkeypatch):
+        """這一步從頭到尾不問 v2 能不能用。問了就有機會被擋。"""
+        import geobingan_sync.v2_guard as guard
+
+        def _explode(*a, **k):
+            raise AssertionError('步驟 1.5 去問了 v2 閘門')
+
+        monkeypatch.setattr(guard, 'v2_unusable_reason', _explode)
+        monkeypatch.setattr(guard, 'refuse_if_v2_unusable', _explode)
+        monkeypatch.setattr(drive_inventory, 'scan_and_save', lambda *a, **k: ([1], True))
+        monkeypatch.setattr(weekly_snapshot, 'check_monthly_activity_trend', lambda **k: None)
+        assert refresh_pdf_inventory.main([]) == 0
+
+
+# ---------- 4. 趨勢檢查只有一個呼叫端 ----------
+
+def test_the_trend_has_exactly_one_caller():
+    """兩個呼叫端＝兩份進度，遲早有一份漏掉（CLAUDE.md「一題只寫一份進度」的同一個形狀）。
+
+    特別是 `weekly_snapshot.main()`：它前面有 v2 閘門，留在那裡就等於這項檢查
+    會隨 v2 消失。
+    """
+    hits = []
+    for dirpath, _dirs, files in os.walk(os.path.join(ROOT, 'geobingan_sync')):
+        for name in files:
+            if not name.endswith('.py'):
+                continue
+            path = os.path.join(dirpath, name)
+            for i, line in enumerate(open(path, encoding='utf-8'), 1):
+                if 'check_monthly_activity_trend(' not in line:
+                    continue                       # 只數呼叫，不數匯入與說明
+                if line.lstrip().startswith(('#', 'def ')):
+                    continue
+                hits.append(f'{os.path.relpath(path, ROOT)}:{i}')
+    assert len(hits) == 1, f'呼叫端不只一個：{hits}'
+    assert 'refresh_pdf_inventory' in hits[0], f'呼叫端應該是不受 v2 影響的那一步，實際是 {hits[0]}'

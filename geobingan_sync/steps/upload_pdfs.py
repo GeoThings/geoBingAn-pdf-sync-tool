@@ -11,7 +11,6 @@
 6. 【新增】JWT Token 自動刷新
 """
 import json
-from geobingan_sync import REPO_ROOT
 import os
 import sys
 import io
@@ -20,8 +19,6 @@ import fcntl
 import requests
 from pathlib import Path
 from datetime import datetime, timedelta
-from google.oauth2 import service_account
-from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaIoBaseDownload
 from typing import Dict, List, Optional
@@ -57,13 +54,6 @@ except ImportError as e:
 current_access_token = JWT_TOKEN
 
 # ================== 設定區域 ==================
-# Google Drive 認證
-SERVICE_ACCOUNT_FILE = os.environ.get(
-    'GOOGLE_CREDENTIALS',
-    str(REPO_ROOT / 'credentials.json')
-)
-SCOPES = ['https://www.googleapis.com/auth/drive.readonly']
-
 # geoBingAn API 設定（從 config.py 匯入）
 # GEOBINGAN_API_URL - 已從 config.py 匯入
 # 使用 construction-reports/upload/ 端點，與網頁上傳相同
@@ -71,10 +61,18 @@ SCOPES = ['https://www.googleapis.com/auth/drive.readonly']
 # 狀態追蹤檔案
 STATE_FILE = './state/uploaded_to_geobingan_7days.json'
 HISTORY_FILE = './state/upload_history_all.json'  # 永久歷史記錄
-# PDF inventory：全 Drive 掃描結果的獨立 snapshot（每 run 寫一次）。
-# 供 weekly_snapshot 月度趨勢告警與 analyze_decline 分析使用——
-# 取代舊的 state['cache']['pdfs']（那份跟著每次上傳全量重寫，浪費 I/O）。
-PDF_INVENTORY_FILE = './state/pdf_inventory.json'
+# PDF inventory：全 Drive 掃描結果的獨立 snapshot。
+# 掃描與落盤已搬到 geobingan_sync/drive_inventory.py（2026-12-14）：那份清單是
+# 月度趨勢告警唯一的資料源，不可以跟著 v2 的上傳步驟一起被關掉——`.pause_upload`
+# 一加上去它就凍結了 74 天，然後發出「11 月下滑 100%」的假警報。理由寫在該模組。
+# 這裡保留同名常數，因為 load_state() 要用它判斷 legacy cache 能不能清。
+from geobingan_sync.drive_inventory import (          # noqa: E402
+    PDF_INVENTORY_FILE,
+    get_drive_service,
+    list_all_folders,
+    list_all_pdfs_with_folder_info,
+    save_pdf_inventory,
+)
 
 # DAYS_AGO, MAX_UPLOADS, DELAY_BETWEEN_UPLOADS 從 config.py (.env) 載入
 
@@ -210,35 +208,6 @@ def load_state() -> dict:
 STATE_LOCK_FILE = STATE_FILE + '.lock'
 
 
-def save_pdf_inventory(all_pdfs: list) -> bool:
-    """寫出全 Drive PDF 清單 snapshot（atomic）。回傳是否成功。
-
-    月度趨勢告警（weekly_snapshot）與 decline 分析（analyze_decline）
-    以此為正式資料來源；每 run 掃描完成後寫一次。
-    寫入失敗不中斷上傳流程，但會回報 False——load_state 只在 inventory
-    檔存在時才移除 legacy cache，故失敗時 fallback 資料源不會被毀。
-    """
-    os.makedirs(os.path.dirname(PDF_INVENTORY_FILE), exist_ok=True)
-    tmp = f"{PDF_INVENTORY_FILE}.tmp.{os.getpid()}"
-    payload = {
-        'last_scan': datetime.now().isoformat(),
-        'pdfs': all_pdfs,
-    }
-    try:
-        with open(tmp, 'w', encoding='utf-8') as f:
-            json.dump(payload, f, ensure_ascii=False)
-        os.replace(tmp, PDF_INVENTORY_FILE)
-        print(f"📦 已更新 PDF inventory（{len(all_pdfs)} 筆）: {PDF_INVENTORY_FILE}")
-        return True
-    except Exception as e:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        print(f"⚠️  PDF inventory 寫入失敗（不影響上傳流程；legacy fallback 將保留）: {e}")
-        return False
-
-
 def save_state(state: dict):
     """儲存已上傳的 PDF 記錄（跨 process 安全）
 
@@ -291,176 +260,6 @@ def save_state(state: dict):
     finally:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
         lock_fd.close()
-
-
-def get_drive_service():
-    """初始化 Google Drive API（Service Account）"""
-    print("🔑 初始化 Google Drive API (Service Account)", flush=True)
-
-    if not os.path.exists(SERVICE_ACCOUNT_FILE):
-        print(f"❌ 找不到 Service Account 金鑰: {SERVICE_ACCOUNT_FILE}")
-        sys.exit(1)
-
-    credentials = service_account.Credentials.from_service_account_file(
-        SERVICE_ACCOUNT_FILE, scopes=SCOPES)
-
-    service = build('drive', 'v3', credentials=credentials)
-    print(f"✅ 已初始化 ({credentials.service_account_email})", flush=True)
-    return service
-
-
-def list_all_folders(service) -> List[Dict]:
-    """
-    列出 Shared Drive 中所有資料夾（完整翻頁）。
-
-    必須翻頁：單次呼叫上限 1000，Drive 資料夾數已超過——
-    曾因未翻頁截斷資料夾列表，導致 758 個資料夾內的 PDF 被靜默漏傳（#65）。
-    翻頁與 429/5xx 重試統一走 drive_utils.paginate_files_list（#67）。
-    """
-    from geobingan_sync.drive_utils import paginate_files_list
-    return paginate_files_list(
-        service,
-        q="mimeType = 'application/vnd.google-apps.folder' and trashed = false",
-        corpora='drive',
-        driveId=SHARED_DRIVE_ID,
-        includeItemsFromAllDrives=True,
-        supportsAllDrives=True,
-        fields='files(id, name, modifiedTime)'
-    )
-
-
-def list_all_pdfs_with_folder_info(service, folders: List[Dict]) -> List[Dict]:
-    """
-    列出 Shared Drive 中所有 PDF，並附加資料夾資訊。
-
-    使用單一 Drive 查詢掃描整個 Shared Drive 的 PDF（分頁），
-    再用 folder lookup table 對應資料夾名稱。
-    比逐資料夾查詢（1000 次 API 呼叫）快 10-20 倍。
-
-    （原有的 24h state 快取機制已移除：讀取閘門依賴的 last_scan 從未被
-    live 路徑寫入、快取永遠不命中，卻讓每次 save_state 白白序列化 ~3MB。）
-
-    Returns:
-        List of dict with keys: id, name, size, modifiedTime, folder_id, folder_name
-    """
-    # 建立 folder_id → folder_name 的查找表
-    folder_lookup = {f['id']: f['name'] for f in folders}
-
-    # 單一查詢掃描整個 Shared Drive 的所有 PDF（分頁處理）
-    print(f"🔍 掃描 Shared Drive 中的所有 PDF...")
-    all_pdfs = []
-    unmatched_count = 0
-    unmatched_samples = []
-    root_level_count = 0
-    page_token = None
-    page_count = 0
-
-    while True:
-        try:
-            # 型別或副檔名任一符合就撈回來，本機再用 _is_pdf 定案。
-            # 只靠 mimeType 會漏掉被標成 application/octet-stream 的真 PDF
-            # （#116 review P1）；2026-10-12 實測 `name contains '.pdf'` 在共享
-            # 硬碟上可用，而且幾乎不會多撈（json／text 不以 .pdf 結尾）。
-            query = ("(mimeType = 'application/pdf' or name contains '.pdf') "
-                     "and trashed = false")
-            results = service.files().list(
-                q=query,
-                corpora='drive',
-                driveId=SHARED_DRIVE_ID,
-                includeItemsFromAllDrives=True,
-                supportsAllDrives=True,
-                pageSize=1000,
-                pageToken=page_token,
-                # mimeType 一定要取：本機判定靠 (檔名, mimeType) 重新推導
-                # 「副檔名與型別矛盾」。不取的話矛盾訊號在掃描這一步就消失，
-                # 一個 .pdf 名字的圖片會被當成正常 PDF 送去解析（#116 review 第二輪）。
-                fields=('nextPageToken, files(id, name, mimeType, size, '
-                        'modifiedTime, parents)')
-            ).execute()
-
-            pdfs = results.get('files', [])
-            page_count += 1
-            print(f"  第 {page_count} 頁: {len(pdfs)} 個 PDF")
-
-            for pdf in pdfs:
-                # 從 parents 找到對應的資料夾名稱
-                parents = pdf.get('parents', [])
-                folder_id = parents[0] if parents else None
-                folder_name = folder_lookup.get(folder_id, '')
-
-                if folder_name:
-                    pdf['folder_id'] = folder_id
-                    pdf['folder_name'] = folder_name
-                    pdf.pop('parents', None)
-                    all_pdfs.append(pdf)
-                elif folder_id == SHARED_DRIVE_ID:
-                    # Shared Drive 根目錄的 PDF：非建案資料、一向不上傳。
-                    # 與 unmatched 分開計數，避免每次執行都觸發告警造成狼來了。
-                    root_level_count += 1
-                else:
-                    # parent 對不到資料夾表 = 掃描結果會缺這份 PDF。
-                    # 曾因資料夾列表被 1000 上限截斷而靜默漏傳整批建案，必須顯式告警。
-                    unmatched_count += 1
-                    if len(unmatched_samples) < 5:
-                        unmatched_samples.append(pdf.get('name', '(unnamed)'))
-
-            page_token = results.get('nextPageToken')
-            if not page_token:
-                break
-
-        except HttpError as e:
-            print(f"  ❌ 批次掃描第 {page_count + 1} 頁失敗: {e}")
-            print(f"  ⚠️  丟棄部分結果，改為逐資料夾完整掃描...")
-            # 批次掃描中斷，無法確定哪些資料夾完整掃到，
-            # 全部丟棄改用逐資料夾查詢確保完整性。
-            # unmatched 計數描述的是已丟棄的批次結果，一併重設避免誤報；
-            # 逐資料夾查詢只掃已知資料夾，無 unmatched 概念。
-            all_pdfs = []
-            unmatched_count = 0
-            unmatched_samples = []
-            root_level_count = 0
-            failed_folders = []
-            for idx, folder in enumerate(folders, 1):
-                if idx % 50 == 0:
-                    print(f"    回退進度: {idx}/{len(folders)} 個資料夾...")
-                try:
-                    # 完整翻頁（#67）：單一建案資料夾 >1000 份 PDF 時不可截斷
-                    from geobingan_sync.drive_utils import paginate_files_list
-                    fallback_query = (
-                        f"'{folder['id']}' in parents and "
-                        f"(mimeType = 'application/pdf' or name contains '.pdf') "
-                        f"and trashed = false"
-                    )
-                    for pdf in paginate_files_list(
-                        service,
-                        q=fallback_query,
-                        includeItemsFromAllDrives=True,
-                        supportsAllDrives=True,
-                        fields='files(id, name, mimeType, size, modifiedTime)'
-                    ):
-                        pdf['folder_id'] = folder['id']
-                        pdf['folder_name'] = folder['name']
-                        all_pdfs.append(pdf)
-                except HttpError as folder_err:
-                    # 先記錄、掃完其餘資料夾再 raise：一次呈現完整失敗清單，
-                    # 但絕不把部分結果當完整掃描回傳/寫快取（fail-closed）
-                    failed_folders.append(folder['name'])
-                    print(f"    ❌ 資料夾掃描失敗（重試已耗盡）: {folder['name']}: {folder_err}")
-            if failed_folders:
-                raise RuntimeError(
-                    f"fallback 掃描有 {len(failed_folders)} 個資料夾持久失敗，"
-                    f"結果不完整、放棄本次掃描: {', '.join(failed_folders[:10])}"
-                )
-            break
-
-    if unmatched_count > 0:
-        print(f"⚠️  {unmatched_count} 個 PDF 的 parent 資料夾不在資料夾列表中，已跳過"
-              f"（若數量偏高，檢查資料夾掃描是否完整）")
-        print(f"    範例: {', '.join(unmatched_samples)}")
-    if root_level_count > 0:
-        print(f"ℹ️  {root_level_count} 個 PDF 位於 Shared Drive 根目錄（非建案資料，照舊不上傳）")
-
-    return all_pdfs
 
 
 def download_pdf(service, file_id: str, file_name: str, max_retries: int = 3) -> Optional[bytes]:
@@ -894,7 +693,7 @@ def main(city: dict = None, catchup_days: int = None, yes: bool = False,
     # 列出所有建案資料夾（完整掃描，因為過濾依據是檔名日期而非資料夾修改時間）
     print(f"\n📁 列出所有建案資料夾...")
     try:
-        project_folders = list_all_folders(service)
+        project_folders = list_all_folders(service, SHARED_DRIVE_ID)
         print(f"✅ 找到 {len(project_folders)} 個資料夾")
     except Exception as e:
         print(f"❌ 掃描資料夾失敗: {e}")
@@ -906,7 +705,7 @@ def main(city: dict = None, catchup_days: int = None, yes: bool = False,
 
     # 收集 PDF（全 Drive 批次掃描；快取機制已移除，見 list_all_pdfs_with_folder_info）
     print(f"\n📄 收集 PDF 檔案...")
-    all_pdfs = list_all_pdfs_with_folder_info(service, project_folders)
+    all_pdfs = list_all_pdfs_with_folder_info(service, project_folders, SHARED_DRIVE_ID)
 
     if not all_pdfs:
         print("❌ 未找到任何 PDF 檔案")

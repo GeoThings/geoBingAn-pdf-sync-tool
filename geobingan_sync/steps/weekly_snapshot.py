@@ -23,7 +23,8 @@ from pathlib import Path
 SNAPSHOT_DIR = './state/weekly_snapshots'
 STATE_DIR = './state'
 DRIVE_CACHE_FILE = './state/uploaded_to_geobingan_7days.json'  # legacy fallback
-PDF_INVENTORY_FILE = './state/pdf_inventory.json'
+# 路徑向產生端要，不在這裡抄一份（#126：同一個值抄好幾份，之後各自漂走）。
+from geobingan_sync.drive_inventory import PDF_INVENTORY_FILE  # noqa: E402
 
 
 def _load_pdf_inventory() -> list:
@@ -212,6 +213,13 @@ def check_monthly_activity_trend(notify: bool = False):
 
     動機：2026-04 觀察到工地監測 PDF 數從 3 月 55 暴跌到 11，雖然個別小變化看不出來，
     但月度匯總一目瞭然。完工退場、法規變動、合規鬆動都可能造成此類訊號。
+
+    **呼叫端是 `steps/refresh_pdf_inventory`，不是這支的 `main()`**（2026-12-14）：
+    這裡量的是雲端硬碟裡有什麼，和 v2 無關；而 `main()` 前面那道
+    `refuse_if_v2_unusable('週報快照')` 是為了快照的 mapping／registry 而設的。
+    掛在閘門後面的代價：v2 一不可用，這項檢查就跟著消失，沒有人在看。
+    它讀的清單也必須是**這一輪剛掃過**的——拿凍結的清單算趨勢，算出來的
+    「下滑 100%」就是 12/07 那則假警報（理由見 `drive_inventory` 的模組說明）。
     """
     pdfs = _load_pdf_inventory()
     if not pdfs:
@@ -314,9 +322,6 @@ def main():
     # 通知新建案
     if args.notify and diff and diff['new_permits']:
         notify_new_permits(diff)
-
-    # 月度活動趨勢檢查
-    check_monthly_activity_trend(notify=args.notify)
 
     # 回傳 diff 供週報使用
     # 回結束碼，不回資料：這是 CLI 入口，而 sys.exit() 拿到 dict 會把它

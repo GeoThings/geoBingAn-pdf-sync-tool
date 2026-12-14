@@ -35,7 +35,7 @@
 
 | 時間 | LaunchAgent | 內容 |
 |------|-------------|------|
-| 每日 08:00 | `com.geothings.geobingan.healthcheck` | 巡檢（**項目以 `health_check.DEFAULT_CHECKS` 為準，不在這裡抄數量**）：JWT Token／磁碟空間／同步狀態／API 連線／排程 Job（PR #53）／上傳暫停（#57）／解析積壓／解析預算（PR #80）／清單新鮮度／來源資料夾（PR #82）／未支援來源（PR #103）／同步錯誤／待送告警（PR #122）；異常經 alert_state 去重後貼 ClickUp，error 級 @（PR #79）；v2 不可用時，需要它憑證的項目回 `skip`＝不查（PR #127，見不變量 1.11） |
+| 每日 08:00 | `com.geothings.geobingan.healthcheck` | 巡檢（**項目以 `health_check.DEFAULT_CHECKS` 為準，不在這裡抄數量**）：JWT Token／磁碟空間／同步狀態／排程 Job（PR #53）／清單新鮮度／雲端硬碟清單（2026-12-14）／來源資料夾（PR #82）／未支援來源（PR #103）／同步錯誤／待送告警（PR #122）；異常經 alert_state 去重後貼 ClickUp，error 級 @（PR #79）；v2 不可用時，需要它憑證的項目回 `skip`＝不查（PR #127，見不變量 1.11） |
 | 每日 08:20 | `com.geothings.geobingan.drainstuck` | 放行我方近 7 天卡住的 pending/failed（**先看 `.pause_upload`**、再探解析引擎健康、走 retry_parse 預留、上限 20；PR #91／#96） |
 | **週一至週五** 10:00 | `com.geothings.geobingan.weeklysync` | 完整流程（步驟 1-4）+ 週一加步驟 5 產 PDF |
 | 週五 17:00 | `com.geothings.geobingan.fridayreport` | 總結週報 PDF → ClickUp |
@@ -57,13 +57,19 @@ v2 關站之後 riskmap.today 永遠解不到，於是每天都會印「檢查�
 `alert_channel_hosts()` 決定就緒，`measured_hosts()` 只影響它自己那一項（API 連線），
 而且另給較短的預算（`MEASURED_DNS_TIMEOUT`），不必每天為一台關掉的主機等滿 90 秒。
 
+**2026-12-14 起只剩通道這一群**：健檢不再對 v2 發任何請求（「API 連線」「解析積壓」
+都已移除），所以沒有東西要等它的 DNS，`measured_hosts()` 與 `MEASURED_DNS_TIMEOUT`
+一併移除——留一份永遠空的清單讀起來像「還沒設定」，不像「刻意不需要」。
+
 **我們決定不去查的主機，不可以把閘門擋住。**
 
 #### 不變量 1.11：沒查過不算通過——「不查」要有自己的狀態
 
-健檢的結果不是只有 ok／warning／error。v2 不可用時，需要它的憑證才量得到的項目
-（解析積壓）會回 **`skip`**：報告裡以 ⏭️ 印出理由，但不算問題、不進告警狀態、
-不通知。
+健檢的結果不是只有 ok／warning／error。需要 v2 憑證才量得到的項目會回 **`skip`**：
+報告裡以 ⏭️ 印出理由，但不算問題、不進告警狀態、不通知。
+
+**2026-12-14 起暫時沒有生產者**：唯一會回 `skip` 的「解析積壓」已隨 v2 移除。狀態、
+渲染與告警狀態機這一側保留——「量不到」一定會再出現，下一次是「JWT Token」退場時。
 
 為什麼不能用現有的三種：`warning` 會變成**永遠亮著的燈**（10/31–11/09 連報 10 天
 「解析積壓檢查失敗: 401」，而真正的新訊號——未支援來源 42 案、4 案近 14 天新增

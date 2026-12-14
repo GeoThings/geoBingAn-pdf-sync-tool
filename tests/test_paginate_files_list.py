@@ -141,7 +141,7 @@ def test_sync_list_files_recursive_paginates(monkeypatch):
 def test_upload_fallback_paginates_per_folder(capsys):
     """upload fallback：批次掃描炸掉後，單一資料夾兩頁 PDF 不得截斷。"""
     from geobingan_sync.steps import upload_pdfs
-    from geobingan_sync.steps.upload_pdfs import list_all_pdfs_with_folder_info
+    from geobingan_sync.drive_inventory import list_all_pdfs_with_folder_info
 
     folders = [{'id': 'f1', 'name': '110建字第0001號'}]
     svc = _FakeService([
@@ -151,7 +151,7 @@ def test_upload_fallback_paginates_per_folder(capsys):
         {'files': [{'id': 'p2', 'name': 'b.pdf', 'modifiedTime': 'x'}]},
     ])
 
-    result = list_all_pdfs_with_folder_info(svc, folders)
+    result = list_all_pdfs_with_folder_info(svc, folders, 'drive-under-test')
 
     assert sorted(p['name'] for p in result) == ['a.pdf', 'b.pdf']
     assert all(p['folder_name'] == '110建字第0001號' for p in result)
@@ -160,7 +160,7 @@ def test_upload_fallback_paginates_per_folder(capsys):
 def test_upload_fallback_fails_closed_on_persistent_folder_error(capsys):
     """fallback 中任一資料夾持久失敗 → 整次掃描 raise，
     不得把其餘資料夾的部分結果當完整掃描回傳（review P2）。"""
-    from geobingan_sync.steps.upload_pdfs import list_all_pdfs_with_folder_info
+    from geobingan_sync.drive_inventory import list_all_pdfs_with_folder_info
 
     folders = [
         {'id': 'bad', 'name': '110建字第0001號'},
@@ -173,7 +173,7 @@ def test_upload_fallback_fails_closed_on_persistent_folder_error(capsys):
     ])
 
     with pytest.raises(RuntimeError, match='110建字第0001號'):
-        list_all_pdfs_with_folder_info(svc, folders)
+        list_all_pdfs_with_folder_info(svc, folders, 'drive-under-test')
 
     out = capsys.readouterr().out
     assert '資料夾掃描失敗' in out
