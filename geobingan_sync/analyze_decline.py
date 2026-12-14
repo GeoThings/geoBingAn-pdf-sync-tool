@@ -173,13 +173,25 @@ def load_pdfs() -> Optional[list]:
             return payload['pdfs']
         except (json.JSONDecodeError, IOError):
             pass
+    # 🔴 legacy 旁路也要驗（2026-12-14 第三輪外部審查）。
+    # inventory 壞掉、而 legacy 檔還在但已經沒有 `cache`（`upload_pdfs.load_state()`
+    # 在 inventory 建立後就會把它移除）時，原本回的是 `[]`——於是 `main()` 把
+    # 「讀不到資料源」當成「有資料、但沒有候選」，印出「無符合條件的候選」。
+    # **讀不到不是一個分析結論。**
     if not DRIVE_CACHE_FILE.exists():
         return None
     try:
         with open(DRIVE_CACHE_FILE, 'r', encoding='utf-8') as f:
-            return json.load(f).get('cache', {}).get('pdfs', [])
+            legacy = json.load(f)
     except (json.JSONDecodeError, IOError):
         return None
+    from geobingan_sync.drive_inventory import inventory_problem
+    cached = {'pdfs': (legacy.get('cache') or {}).get('pdfs')}
+    problem = inventory_problem(cached)
+    if problem:
+        print(f"⚠️  legacy 快取也不可用（{problem}）——不做衰退分析")
+        return None
+    return cached['pdfs']
 
 
 def main():

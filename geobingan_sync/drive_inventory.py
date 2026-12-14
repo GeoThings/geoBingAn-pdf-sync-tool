@@ -320,6 +320,19 @@ def inventory_problem(payload) -> str:
     for i, item in enumerate(pdfs):
         if not isinstance(item, dict):
             return f'第 {i} 筆是 {type(item).__name__}，不是物件（分析端會直接炸掉）'
+        # 🔴 只驗「是不是 dict」不夠（2026-12-14 第三輪外部審查）。
+        # `{"name": null}` 會讓日期 parser 對 None 呼叫 `.replace()` 直接炸掉
+        # ——注意這和「缺 name」不一樣：缺 key 時 `.get('name','')` 回空字串、
+        # 只是被靜靜跳過；key 在而值是 None 時回的就是 None。
+        # 而 `{}` 這種沒有欄位的紀錄會被每個月都算成 0，變成假的下滑。
+        # 所以按**消費端實際會用的欄位**驗：分月靠 name，候選分析靠 folder_name。
+        name = item.get('name')
+        if not isinstance(name, str) or not name:
+            return (f'第 {i} 筆的 name 是 {type(name).__name__}'
+                    f'{"（空字串）" if name == "" else ""}，分月函式要用它')
+        folder = item.get('folder_name')
+        if not isinstance(folder, str):
+            return f'第 {i} 筆的 folder_name 是 {type(folder).__name__}，候選分析要用它'
     return ''
 
 
@@ -344,8 +357,32 @@ def enabled_drive_ids() -> List[str]:
     return ids or [default_shared_drive_id()]
 
 
+def drives_with_existing_records(path: str = None):
+    """現有清單裡有資料的硬碟。回 (有標記的 drive_id 集合, 有沒有未標記的紀錄)。
+
+    單一硬碟掃出來的清單不帶 `drive_id`（刻意的，見 `scan_and_save`），所以
+    「有未標記的紀錄」代表**無法歸屬**——那種情況下不能放行任何硬碟掃到 0 筆，
+    因為我們分不出那些紀錄是不是正屬於它。
+    """
+    try:
+        with open(path or PDF_INVENTORY_FILE, 'r', encoding='utf-8') as f:
+            pdfs = json.load(f).get('pdfs') or []
+    except (OSError, ValueError):
+        return set(), False
+    tagged, untagged = set(), False
+    for item in pdfs:
+        if not isinstance(item, dict):
+            continue
+        did = item.get('drive_id')
+        if did:
+            tagged.add(did)
+        else:
+            untagged = True
+    return tagged, untagged
+
+
 def scan_and_save(service=None, drive_ids: List[str] = None, path: str = None,
-                  allow_empty_drives: bool = False):
+                  allow_empty_drives: List[str] = None):
     """掃描所有啟用城市的共享雲端硬碟並寫出 inventory。回 (pdfs, saved)。
 
     掃不到任何 PDF 時**不寫檔**：那是「沒量到」，不是「硬碟空了」，覆蓋上去會
@@ -382,15 +419,33 @@ def scan_and_save(service=None, drive_ids: List[str] = None, path: str = None,
     # 原本只在 `not pdfs` 時拒寫，於是「台北 4 萬筆、第二個城市 0 筆」會被寫進去
     # ——而少一個城市在月度趨勢上長得就跟「報告變少了」一模一樣。那正是這整個
     # PR 要消滅的那種假訊號，只是換了一個入口。
-    if empty and not allow_empty_drives:
-        print(f"⚠️  這些硬碟掃到 0 筆：{'、'.join(empty)}"
-              f"——不覆寫現有 inventory（未取得 ≠ 0）")
-        print("   真的是空的（例如剛啟用、還沒有報告的城市）請帶 --allow-empty-drive；"
-              "或先在 data/cities.json 把它停用。")
-        return pdfs, False
+    # 🔴 放行要**指名硬碟**，而且不可以放行「昨天還有資料」的硬碟
+    # （2026-12-14 第三輪外部審查）。原本是一個布林的全放行，於是操作者為了剛
+    # 啟用的 C 城市加上旗標時，同一輪碰巧掃到 0 筆的 B 硬碟也被一起放過——
+    # 實測：舊清單 A 60 筆＋B 20 筆，帶旗標之後寫進去只剩 A 的 60 筆，B 整個消失，
+    # 健檢還回 ok、趨勢印出「11 月 0 份、下滑 100%」。那正是把「未取得」寫成
+    # 「歸零」，而且新的掃描時間會把缺口蓋掉。
+    allowed = set(allow_empty_drives or ())
+    if empty:
+        had_records, untagged = drives_with_existing_records(path)
+        blocked = []
+        for did in empty:
+            if did not in allowed:
+                blocked.append(f'{did}（未指名放行）')
+            elif did in had_records:
+                blocked.append(f'{did}（現有清單裡還有它的資料，0 筆＝沒量到）')
+            elif untagged:
+                blocked.append(f'{did}（現有清單沒有硬碟標記，無法確認那些資料是不是它的）')
+        if blocked:
+            print(f"⚠️  這些硬碟掃到 0 筆：{'、'.join(blocked)}"
+                  f"——不覆寫現有 inventory（未取得 ≠ 0）")
+            print("   真的是空的（例如剛啟用、還沒有報告的城市）請帶"
+                  " --allow-empty-drive <DRIVE_ID>；現有清單裡還有它的資料時不會放行，"
+                  "那種情況請查掃描為什麼回 0，或先在 data/cities.json 把它停用。")
+            return pdfs, False
 
     if not pdfs:
-        # allow_empty_drives 也不能寫出一份空清單：那是把「沒量到」寫成「歸零」。
+        # 放行旗標也不能寫出一份空清單：那是把「沒量到」寫成「歸零」。
         print("⚠️  掃描結果 0 筆 PDF——不覆寫現有 inventory（未取得 ≠ 0）")
         return pdfs, False
     return pdfs, save_pdf_inventory(pdfs, path=path)

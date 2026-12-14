@@ -31,8 +31,10 @@ import sys
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description='重新整理雲端硬碟 PDF 清單 + 月度趨勢檢查')
     parser.add_argument('--notify', action='store_true', help='月度趨勢異常時發送通知')
-    parser.add_argument('--allow-empty-drive', action='store_true',
-                        help='允許某個硬碟掃到 0 筆（剛啟用、還沒有報告的城市）')
+    parser.add_argument('--allow-empty-drive', action='append', metavar='DRIVE_ID',
+                        default=[],
+                        help='允許指名的硬碟掃到 0 筆（剛啟用、還沒有報告的城市）；'
+                             '可重複。現有清單裡還有它的資料時不會放行。')
     args = parser.parse_args(argv)
 
     from geobingan_sync.drive_inventory import scan_and_save

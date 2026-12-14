@@ -44,10 +44,19 @@ def _load_pdf_inventory() -> list:
             return payload['pdfs']
         except (json.JSONDecodeError, IOError):
             pass
+    # legacy 旁路同樣要驗（理由見 analyze_decline.load_pdfs）：壞掉的內容餵進
+    # 分月函式會炸，而缺欄位的內容會被每個月都算成 0 → 假的下滑。
     if os.path.exists(DRIVE_CACHE_FILE):
         try:
             with open(DRIVE_CACHE_FILE, 'r', encoding='utf-8') as f:
-                return json.load(f).get('cache', {}).get('pdfs', [])
+                legacy = json.load(f)
+            from geobingan_sync.drive_inventory import inventory_problem
+            cached = {'pdfs': (legacy.get('cache') or {}).get('pdfs')}
+            problem = inventory_problem(cached)
+            if problem:
+                print(f"⚠️  legacy 快取不可用（{problem}）——這一輪不算月度趨勢")
+                return []
+            return cached['pdfs']
         except (json.JSONDecodeError, IOError):
             pass
     return []

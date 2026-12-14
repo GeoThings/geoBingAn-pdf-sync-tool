@@ -27,7 +27,8 @@ def _inv(tmp_path, last_scan, count=2, name='pdf_inventory.json'):
     p = tmp_path / name
     p.write_text(json.dumps({
         'last_scan': last_scan,
-        'pdfs': [{'id': f'p{i}'} for i in range(count)],
+        'pdfs': [{'id': f'p{i}', 'name': f'110建字第0001號-2026-11-{i + 1:02d}.pdf',
+                  'folder_name': '110建字第0001號'} for i in range(count)],
     }), encoding='utf-8')
     return str(p)
 
@@ -169,7 +170,9 @@ class TestTheContentMustBeUsable:
     def test_a_real_list_still_passes(self, tmp_path):
         level, msg = self._fresh(
             tmp_path,
-            {'last_scan': '2026-12-14T06:00:00', 'pdfs': [{'id': 'p1'}, {'id': 'p2'}]},
+            {'last_scan': '2026-12-14T06:00:00',
+             'pdfs': [{'name': 'a-2026-11-01.pdf', 'folder_name': '110建字第0001號'},
+                      {'name': 'b-2026-11-02.pdf', 'folder_name': '110建字第0001號'}]},
             'e.json')
         assert level == 'ok' and '2 筆' in msg
 
@@ -197,7 +200,10 @@ class TestTheElementsMustBeUsableToo:
         assert '1 筆' not in msg and 'NoneType' in msg
 
     def test_a_string_element_is_not_a_record(self, tmp_path):
-        level, msg = self._fresh(tmp_path, [{'name': 'ok.pdf'}, 'bad'], 'b.json')
+        level, msg = self._fresh(
+            tmp_path,
+            [{'name': 'ok.pdf', 'folder_name': '110建字第0001號'}, 'bad'],
+            'b.json')
         assert level == 'error' and '第 1 筆' in msg
 
     def test_the_analysers_would_really_crash_on_it(self):
@@ -212,8 +218,10 @@ class TestTheElementsMustBeUsableToo:
         from geobingan_sync.steps import weekly_snapshot
         from geobingan_sync import analyze_decline
         inv = tmp_path / 'pdf_inventory.json'
-        inv.write_text(json.dumps({'last_scan': '2026-12-14T06:00:00',
-                                   'pdfs': [{'name': 'a.pdf'}, None]}), encoding='utf-8')
+        inv.write_text(json.dumps({
+            'last_scan': '2026-12-14T06:00:00',
+            'pdfs': [{'name': 'a.pdf', 'folder_name': '110建字第0001號'}, None],
+        }), encoding='utf-8')
 
         monkeypatch.setattr(weekly_snapshot, 'PDF_INVENTORY_FILE', str(inv))
         monkeypatch.setattr(weekly_snapshot, 'DRIVE_CACHE_FILE', str(tmp_path / 'none.json'))
@@ -227,8 +235,69 @@ class TestTheElementsMustBeUsableToo:
     def test_the_rule_lives_in_one_place(self):
         """三個讀取端共用同一份判準，不各寫一套。"""
         from geobingan_sync.drive_inventory import inventory_problem
-        assert inventory_problem({'pdfs': [{'name': 'a'}]}) == ''
+        assert inventory_problem(
+            {'pdfs': [{'name': 'a.pdf', 'folder_name': '110建字第0001號'}]}) == ''
         assert 'NoneType' in inventory_problem({'pdfs': [None]})
         assert inventory_problem({'pdfs': []})
         assert inventory_problem({'pdfs': 'nope'})
         assert inventory_problem([])
+
+
+class TestTheLegacyFallbackIsValidatedToo:
+    """🔴 2026-12-14 第三輪外部審查抓到的既有旁路。
+
+    inventory 壞掉、而 legacy 檔還在但已經沒有 `cache`（`upload_pdfs.load_state()`
+    在 inventory 建立後就會把它移除）時，兩個讀取端原本都回 `[]`，於是衰退 CLI
+    把「讀不到資料源」印成「無符合條件的候選」。**讀不到不是一個分析結論。**
+    """
+
+    def _broken(self, tmp_path, legacy_payload):
+        inv = tmp_path / 'pdf_inventory.json'
+        inv.write_text('{ not json', encoding='utf-8')
+        legacy = tmp_path / 'uploaded.json'
+        legacy.write_text(json.dumps(legacy_payload), encoding='utf-8')
+        return inv, legacy
+
+    def test_analyze_decline_returns_none_not_an_empty_conclusion(self, tmp_path,
+                                                                  monkeypatch, capsys):
+        from geobingan_sync import analyze_decline
+        inv, legacy = self._broken(tmp_path, {'uploaded_files': []})
+        monkeypatch.setattr(analyze_decline, 'PDF_INVENTORY_FILE', inv)
+        monkeypatch.setattr(analyze_decline, 'DRIVE_CACHE_FILE', legacy)
+        assert analyze_decline.load_pdfs() is None, \
+            '回 [] 會讓 CLI 印出「無符合條件的候選」——那是把讀不到當成結論'
+        assert '不可用' in capsys.readouterr().out
+
+    def test_the_trend_reader_refuses_too(self, tmp_path, monkeypatch, capsys):
+        from geobingan_sync.steps import weekly_snapshot
+        inv, legacy = self._broken(tmp_path, {'uploaded_files': []})
+        monkeypatch.setattr(weekly_snapshot, 'PDF_INVENTORY_FILE', str(inv))
+        monkeypatch.setattr(weekly_snapshot, 'DRIVE_CACHE_FILE', str(legacy))
+        assert weekly_snapshot._load_pdf_inventory() == []
+        assert '不可用' in capsys.readouterr().out
+
+    def test_a_good_legacy_cache_still_works(self, tmp_path, monkeypatch):
+        """升級後第一次 weekly sync 之前，legacy 仍是唯一資料源——不可以一併擋掉。"""
+        from geobingan_sync import analyze_decline
+        from geobingan_sync.steps import weekly_snapshot
+        good = [{'name': 'a-2026-11-01.pdf', 'folder_name': '110建字第0001號'}]
+        inv, legacy = self._broken(tmp_path, {'cache': {'pdfs': good}})
+        monkeypatch.setattr(analyze_decline, 'PDF_INVENTORY_FILE', inv)
+        monkeypatch.setattr(analyze_decline, 'DRIVE_CACHE_FILE', legacy)
+        assert analyze_decline.load_pdfs() == good
+        monkeypatch.setattr(weekly_snapshot, 'PDF_INVENTORY_FILE', str(inv))
+        monkeypatch.setattr(weekly_snapshot, 'DRIVE_CACHE_FILE', str(legacy))
+        assert weekly_snapshot._load_pdf_inventory() == good
+
+    def test_a_legacy_cache_with_broken_records_is_refused(self, tmp_path, monkeypatch):
+        from geobingan_sync import analyze_decline
+        inv, legacy = self._broken(tmp_path, {'cache': {'pdfs': [{'name': None}]}})
+        monkeypatch.setattr(analyze_decline, 'PDF_INVENTORY_FILE', inv)
+        monkeypatch.setattr(analyze_decline, 'DRIVE_CACHE_FILE', legacy)
+        assert analyze_decline.load_pdfs() is None
+
+    def test_the_parser_really_crashes_on_a_null_name(self):
+        """釘住「為什麼 name=None 要算 error」：parser 是真的會炸。"""
+        from geobingan_sync.steps.weekly_snapshot import _bin_pdfs_by_report_month
+        with pytest.raises(AttributeError):
+            _bin_pdfs_by_report_month([{'name': None, 'folder_name': 'x'}])
