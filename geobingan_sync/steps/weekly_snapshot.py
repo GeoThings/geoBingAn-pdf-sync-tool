@@ -32,7 +32,16 @@ def _load_pdf_inventory() -> list:
     if os.path.exists(PDF_INVENTORY_FILE):
         try:
             with open(PDF_INVENTORY_FILE, 'r', encoding='utf-8') as f:
-                return json.load(f).get('pdfs', [])
+                payload = json.load(f)
+            # 不可用就回空，不要把壞掉的內容餵進分月函式（它會直接炸掉），
+            # 也不要靜靜濾掉壞的那幾筆——那會變成「少算幾份」的假下滑。
+            # 亮燈是健檢「雲端硬碟清單」那一項的事，這裡只負責不製造假數字。
+            from geobingan_sync.drive_inventory import inventory_problem
+            problem = inventory_problem(payload)
+            if problem:
+                print(f"⚠️  PDF 清單不可用（{problem}）——這一輪不算月度趨勢")
+                return []
+            return payload['pdfs']
         except (json.JSONDecodeError, IOError):
             pass
     if os.path.exists(DRIVE_CACHE_FILE):

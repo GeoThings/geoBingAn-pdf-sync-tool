@@ -172,3 +172,63 @@ class TestTheContentMustBeUsable:
             {'last_scan': '2026-12-14T06:00:00', 'pdfs': [{'id': 'p1'}, {'id': 'p2'}]},
             'e.json')
         assert level == 'ok' and '2 筆' in msg
+
+
+class TestTheElementsMustBeUsableToo:
+    """🔴 2026-12-14 第二輪外部審查：結構驗證原本停在最外層。
+
+    `pdfs: [null]` 會讓健檢回「ok、1 筆」，而同一份內容送進分月函式立刻
+    `AttributeError: 'NoneType' object has no attribute 'get'`。
+    **趨勢根本跑不起來，健檢卻說一切正常。**
+    """
+
+    def _fresh(self, tmp_path, pdfs, name):
+        p = tmp_path / name
+        p.write_text(json.dumps({'last_scan': '2026-12-14T06:00:00', 'pdfs': pdfs}),
+                     encoding='utf-8')
+        s = tmp_path / ('sync_' + name)
+        s.write_text(json.dumps({'last_run': '2026-12-14T07:00:00'}), encoding='utf-8')
+        return health_check.check_pdf_inventory_freshness(
+            inventory_path=str(p), sync_path=str(s), now=NOW)
+
+    def test_a_null_element_is_not_one_record(self, tmp_path):
+        level, msg = self._fresh(tmp_path, [None], 'a.json')
+        assert level == 'error'
+        assert '1 筆' not in msg and 'NoneType' in msg
+
+    def test_a_string_element_is_not_a_record(self, tmp_path):
+        level, msg = self._fresh(tmp_path, [{'name': 'ok.pdf'}, 'bad'], 'b.json')
+        assert level == 'error' and '第 1 筆' in msg
+
+    def test_the_analysers_would_really_crash_on_it(self):
+        """釘住「為什麼這要算 error」：分析端是真的會炸，不是潔癖。"""
+        from geobingan_sync.steps.weekly_snapshot import _bin_pdfs_by_report_month
+        with pytest.raises(AttributeError):
+            _bin_pdfs_by_report_month([None])
+
+    def test_the_readers_refuse_instead_of_feeding_junk_forward(self, tmp_path,
+                                                               monkeypatch, capsys):
+        """讀取端回空／None，不要靜靜濾掉壞的那幾筆（那會變成假的下滑）。"""
+        from geobingan_sync.steps import weekly_snapshot
+        from geobingan_sync import analyze_decline
+        inv = tmp_path / 'pdf_inventory.json'
+        inv.write_text(json.dumps({'last_scan': '2026-12-14T06:00:00',
+                                   'pdfs': [{'name': 'a.pdf'}, None]}), encoding='utf-8')
+
+        monkeypatch.setattr(weekly_snapshot, 'PDF_INVENTORY_FILE', str(inv))
+        monkeypatch.setattr(weekly_snapshot, 'DRIVE_CACHE_FILE', str(tmp_path / 'none.json'))
+        assert weekly_snapshot._load_pdf_inventory() == []
+
+        monkeypatch.setattr(analyze_decline, 'PDF_INVENTORY_FILE', inv)
+        monkeypatch.setattr(analyze_decline, 'DRIVE_CACHE_FILE', tmp_path / 'none.json')
+        assert analyze_decline.load_pdfs() is None
+        assert '不可用' in capsys.readouterr().out
+
+    def test_the_rule_lives_in_one_place(self):
+        """三個讀取端共用同一份判準，不各寫一套。"""
+        from geobingan_sync.drive_inventory import inventory_problem
+        assert inventory_problem({'pdfs': [{'name': 'a'}]}) == ''
+        assert 'NoneType' in inventory_problem({'pdfs': [None]})
+        assert inventory_problem({'pdfs': []})
+        assert inventory_problem({'pdfs': 'nope'})
+        assert inventory_problem([])

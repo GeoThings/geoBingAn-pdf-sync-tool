@@ -537,16 +537,13 @@ def check_pdf_inventory_freshness(inventory_path=None, sync_path=None, now=None)
     #   * `pdfs: "invalid"`        → 「7 筆」＋綠燈（數的是字串長度）
     # 而月度趨勢那一端拿不到 list 就直接 return——變成「沒有分析、健檢卻正常」。
     # 檔案存在、時間也新鮮，不等於內容可用。**未取得 ≠ 0。**
-    pdfs = inv.get('pdfs')
-    if not isinstance(pdfs, list):
-        return 'error', (
-            f'PDF 清單內容不可用：pdfs 是 {type(pdfs).__name__}，不是清單'
-            f'——月度監測趨勢會拿不到資料（未取得 ≠ 0）')
-    count = len(pdfs)
-    if count == 0:
-        return 'error', (
-            'PDF 清單是空的（0 筆）——雲端硬碟不會真的一份報告都沒有，'
-            '這是沒量到，不是量到 0（未取得 ≠ 0）')
+    # 判準向產生端要，不在這裡抄一份（分析端炸不炸掉由它說了算）。
+    from geobingan_sync.drive_inventory import inventory_problem
+    problem = inventory_problem(inv)
+    if problem:
+        return 'error', (f'PDF 清單內容不可用：{problem}'
+                         f'——月度監測趨勢會拿不到資料（未取得 ≠ 0）')
+    count = len(inv['pdfs'])
 
     age_days = (now - scanned).total_seconds() / 86400
     base = f'清單 {scanned:%Y-%m-%d} 掃描、{count} 筆'

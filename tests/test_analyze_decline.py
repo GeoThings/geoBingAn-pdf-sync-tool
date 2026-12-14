@@ -78,3 +78,60 @@ class TestFindDeclineCandidates:
                 pdfs.append(self._make_pdf(f'112建字第000{i}號工程site{i}', f'f_{d}.pdf', folder_id=f'fid{i}'))
         result = find_decline_candidates(pdfs, 2026, 4, top=3)
         assert len(result) == 3
+
+
+class TestTwoCitiesWithTheSamePermitNumberDoNotMerge:
+    """🔴 2026-12-14 第二輪外部審查重現的情境。
+
+    建照號碼只在一個城市內唯一。分組鍵若只有 `folder_name`，兩個城市有同名
+    資料夾時會把月份計數加總、`folder_id` 被後一筆覆蓋，於是 **B 地的報告會蓋掉
+    A 地的停報**——調查對象與數字一起失真，比不分析更糟。
+    """
+
+    SITE = '110建字第0001號某某新建工程觀測報告'
+
+    def _reports(self, drive_id, months, day='15'):
+        return [{'name': f'{self.SITE}-2026-{m:02d}-{day}.pdf',
+                 'folder_name': self.SITE,
+                 'folder_id': f'folder-of-{drive_id}',
+                 'drive_id': drive_id,
+                 'modifiedTime': f'2026-{m:02d}-{day}T00:00:00Z'}
+                for m in months for _ in range(2)]
+
+    def test_a_stopped_site_is_a_candidate_on_its_own(self):
+        pdfs = self._reports('taipei', [8, 9, 10])      # 11 月歸零
+        got = find_decline_candidates(pdfs, 2026, 11, top=5)
+        assert [c['folder'] for c in got] == [self.SITE]
+
+    def test_another_city_with_the_same_name_does_not_hide_it(self):
+        """加進 B 地同名工地的一份 11 月報告，A 地的停報不可以消失。"""
+        pdfs = self._reports('taipei', [8, 9, 10])
+        pdfs += [{'name': f'{self.SITE}-2026-11-20.pdf',
+                  'folder_name': self.SITE,
+                  'folder_id': 'folder-of-other',
+                  'drive_id': 'other-city',
+                  'modifiedTime': '2026-11-20T00:00:00Z'}]
+        got = find_decline_candidates(pdfs, 2026, 11, top=5)
+        folders = [c['folder'] for c in got]
+        assert self.SITE in folders, 'B 地的報告把 A 地的停報蓋掉了'
+        taipei = [c for c in got if c.get('drive_id') == 'taipei']
+        assert len(taipei) == 1, f'台北那筆要獨立存在，實際候選：{got}'
+
+    def test_the_folder_link_points_at_the_right_city(self):
+        pdfs = self._reports('taipei', [8, 9, 10])
+        pdfs += [{'name': f'{self.SITE}-2026-11-20.pdf', 'folder_name': self.SITE,
+                  'folder_id': 'folder-of-other', 'drive_id': 'other-city',
+                  'modifiedTime': '2026-11-20T00:00:00Z'}]
+        taipei = [c for c in find_decline_candidates(pdfs, 2026, 11, top=5)
+                  if c.get('drive_id') == 'taipei'][0]
+        assert taipei['folder_id'] == 'folder-of-taipei', \
+            '連結指到別的城市去了（folder_id 被後一筆覆蓋）'
+
+    def test_a_single_city_inventory_still_works_without_drive_id(self):
+        """單一城市的清單沒有 drive_id 欄位，行為不可以改變。"""
+        pdfs = [{'name': f'{self.SITE}-2026-{m:02d}-15.pdf', 'folder_name': self.SITE,
+                 'folder_id': 'f1', 'modifiedTime': f'2026-{m:02d}-15T00:00:00Z'}
+                for m in (8, 9, 10) for _ in range(2)]
+        got = find_decline_candidates(pdfs, 2026, 11, top=5)
+        assert [c['folder'] for c in got] == [self.SITE]
+        assert got[0]['drive_id'] == ''

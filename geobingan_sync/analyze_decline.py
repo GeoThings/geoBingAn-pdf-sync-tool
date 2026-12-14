@@ -69,30 +69,38 @@ def find_decline_candidates(
     回傳每個候選含：folder, folder_id, latest_filename, latest_filename_date,
     latest_drive_modified_time, batch_upload_warning, monthly_distribution。
     """
+    # 🔴 分組鍵是 **(drive_id, folder_name)**，不是只有 folder_name
+    # （2026-12-14 第二輪外部審查）。建照號碼只在一個城市內唯一；兩個城市有同名
+    # 資料夾時，用名字當鍵會把兩地的月份計數加總、`folder_id` 被後一筆覆蓋，
+    # 於是 B 地的報告會**蓋掉 A 地的停報**——實測：A 在 8/9/10 月各兩份、11 月
+    # 歸零本來會列為候選，加進 B 地同名工地的一份 11 月報告後，候選變成空的。
+    # 調查對象與數字一起失真，比不分析更糟。
     by_folder = defaultdict(lambda: defaultdict(int))
-    folder_id_lookup: Dict[str, str] = {}
-    folder_files: Dict[str, list] = defaultdict(list)
-    folder_modified_times: Dict[str, set] = defaultdict(set)
+    folder_id_lookup: Dict[tuple, str] = {}
+    folder_files: Dict[tuple, list] = defaultdict(list)
+    folder_modified_times: Dict[tuple, set] = defaultdict(set)
 
     for p in pdfs:
         folder = p.get('folder_name', '')
         if not folder:
             continue
-        folder_id_lookup[folder] = p.get('folder_id', '')
+        key = (p.get('drive_id', ''), folder)
+        folder_id_lookup[key] = p.get('folder_id', '')
         modified = p.get('modifiedTime', '')
         if modified:
-            folder_modified_times[folder].add(modified[:10])
+            folder_modified_times[key].add(modified[:10])
 
         d = _parse_filename_date(p.get('name', ''), folder)
         if d is None:
             continue
-        by_folder[folder][(d.year, d.month)] += 1
-        folder_files[folder].append((d, p.get('name', ''), modified))
+        by_folder[key][(d.year, d.month)] += 1
+        folder_files[key].append((d, p.get('name', ''), modified))
 
     prior_keys = [_months_back(target_year, target_month, n) for n in range(1, prior_months + 1)]
 
     candidates = []
-    for folder, months in by_folder.items():
+    for key, months in by_folder.items():
+        drive_id, folder = key
         if not _is_real_site(folder):
             continue
         prior_counts = [months.get(k, 0) for k in prior_keys]
@@ -101,11 +109,11 @@ def find_decline_candidates(
         if months.get((target_year, target_month), 0) > max_target:
             continue
 
-        files = sorted(folder_files[folder], key=lambda x: x[0], reverse=True)
+        files = sorted(folder_files[key], key=lambda x: x[0], reverse=True)
         latest = files[0] if files else None
 
         # batch upload 偵測：所有 modifiedTime 集中在 1-2 天內 + 檔名日期 > 6 個月舊
-        mt_dates = folder_modified_times[folder]
+        mt_dates = folder_modified_times[key]
         batch_warn = ''
         if len(mt_dates) <= 2 and latest:
             latest_age_days = (datetime.now() - latest[0]).days
@@ -115,7 +123,10 @@ def find_decline_candidates(
         prior_total = sum(prior_counts)
         candidates.append({
             'folder': folder,
-            'folder_id': folder_id_lookup.get(folder, ''),
+            # 不同城市可能有同名建照，所以 folder_id 要用含 drive 的鍵去查；
+            # 用名字查會拿到後一筆覆蓋掉的那個 id，連結指到別的城市去。
+            'folder_id': folder_id_lookup.get(key, ''),
+            'drive_id': drive_id,
             'prior_total': prior_total,
             'monthly': {f'{y}-{m:02d}': months.get((y, m), 0) for y, m in
                         [_months_back(target_year, target_month, n) for n in range(prior_months, -2, -1)]},
@@ -153,7 +164,13 @@ def load_pdfs() -> Optional[list]:
     if PDF_INVENTORY_FILE.exists():
         try:
             with open(PDF_INVENTORY_FILE, 'r', encoding='utf-8') as f:
-                return json.load(f).get('pdfs', [])
+                payload = json.load(f)
+            from geobingan_sync.drive_inventory import inventory_problem
+            problem = inventory_problem(payload)
+            if problem:
+                print(f"⚠️  PDF 清單不可用（{problem}）——不做衰退分析")
+                return None
+            return payload['pdfs']
         except (json.JSONDecodeError, IOError):
             pass
     if not DRIVE_CACHE_FILE.exists():

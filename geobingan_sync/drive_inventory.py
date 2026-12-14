@@ -299,6 +299,30 @@ def list_all_pdfs_with_folder_info(service, folders: List[Dict],
     return all_pdfs
 
 
+def inventory_problem(payload) -> str:
+    """這份 inventory 能不能拿來分析？不能的話回傳理由，能的話回空字串。
+
+    判準放在**產生端**，三個讀取端（健檢的「雲端硬碟清單」、月度趨勢、衰退分析）
+    共用同一份，不各寫一套——各寫一套就會在不同時間點對「什麼叫可用」改變主意。
+
+    🔴 2026-12-14 第二輪外部審查：原本只驗到最外層（`pdfs` 是不是 list、是不是
+    空的），於是 `pdfs: [null]` 會讓健檢回「ok、1 筆」，而同一份內容送進分月函式
+    立刻 `AttributeError: 'NoneType' object has no attribute 'get'`。
+    **趨勢根本跑不起來，健檢卻說一切正常**——假綠燈的教科書形狀。
+    """
+    if not isinstance(payload, dict):
+        return f'最外層是 {type(payload).__name__}，不是物件'
+    pdfs = payload.get('pdfs')
+    if not isinstance(pdfs, list):
+        return f'pdfs 是 {type(pdfs).__name__}，不是清單'
+    if not pdfs:
+        return '清單是空的（0 筆）——雲端硬碟不會真的一份報告都沒有'
+    for i, item in enumerate(pdfs):
+        if not isinstance(item, dict):
+            return f'第 {i} 筆是 {type(item).__name__}，不是物件（分析端會直接炸掉）'
+    return ''
+
+
 def enabled_drive_ids() -> List[str]:
     """所有啟用城市的共享雲端硬碟 ID（去重、保序）。
 
