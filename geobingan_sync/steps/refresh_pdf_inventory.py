@@ -31,12 +31,14 @@ import sys
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description='重新整理雲端硬碟 PDF 清單 + 月度趨勢檢查')
     parser.add_argument('--notify', action='store_true', help='月度趨勢異常時發送通知')
+    parser.add_argument('--allow-empty-drive', action='store_true',
+                        help='允許某個硬碟掃到 0 筆（剛啟用、還沒有報告的城市）')
     args = parser.parse_args(argv)
 
     from geobingan_sync.drive_inventory import scan_and_save
 
     try:
-        pdfs, saved = scan_and_save()
+        pdfs, saved = scan_and_save(allow_empty_drives=args.allow_empty_drive)
     except Exception as e:                                          # noqa: BLE001
         # 不吐 traceback、也不中止整輪：報告本身已經由步驟 1 進到雲端硬碟了。
         # 持續失敗由健檢的「雲端硬碟清單」接手（它比對 last_scan 與同步的

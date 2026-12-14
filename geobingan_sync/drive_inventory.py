@@ -320,7 +320,8 @@ def enabled_drive_ids() -> List[str]:
     return ids or [default_shared_drive_id()]
 
 
-def scan_and_save(service=None, drive_ids: List[str] = None, path: str = None):
+def scan_and_save(service=None, drive_ids: List[str] = None, path: str = None,
+                  allow_empty_drives: bool = False):
     """掃描所有啟用城市的共享雲端硬碟並寫出 inventory。回 (pdfs, saved)。
 
     掃不到任何 PDF 時**不寫檔**：那是「沒量到」，不是「硬碟空了」，覆蓋上去會
@@ -339,17 +340,33 @@ def scan_and_save(service=None, drive_ids: List[str] = None, path: str = None):
     service = service or get_drive_service()
     pdfs: List[Dict] = []
     multi = len(drive_ids) > 1
+    empty: List[str] = []
     for did in drive_ids:
         folders = list_all_folders(service, did)
         print(f"✅ 找到 {len(folders)} 個資料夾（drive {did[:8]}…）")
         found = list_all_pdfs_with_folder_info(service, folders, did)
+        if not found:
+            empty.append(did)
         if multi:
             # 只在多硬碟時加：單一硬碟時每筆多一個欄位，等於把 4 萬多筆的清單
             # 白白撐大，而那份檔案已經 10 MB 了。
             for item in found:
                 item['drive_id'] = did
         pdfs.extend(found)
+
+    # 🔴 **逐個硬碟都要擋，不是只擋合併後的總數**（2026-12-14 第二輪外部審查）。
+    # 原本只在 `not pdfs` 時拒寫，於是「台北 4 萬筆、第二個城市 0 筆」會被寫進去
+    # ——而少一個城市在月度趨勢上長得就跟「報告變少了」一模一樣。那正是這整個
+    # PR 要消滅的那種假訊號，只是換了一個入口。
+    if empty and not allow_empty_drives:
+        print(f"⚠️  這些硬碟掃到 0 筆：{'、'.join(empty)}"
+              f"——不覆寫現有 inventory（未取得 ≠ 0）")
+        print("   真的是空的（例如剛啟用、還沒有報告的城市）請帶 --allow-empty-drive；"
+              "或先在 data/cities.json 把它停用。")
+        return pdfs, False
+
     if not pdfs:
+        # allow_empty_drives 也不能寫出一份空清單：那是把「沒量到」寫成「歸零」。
         print("⚠️  掃描結果 0 筆 PDF——不覆寫現有 inventory（未取得 ≠ 0）")
         return pdfs, False
     return pdfs, save_pdf_inventory(pdfs, path=path)

@@ -357,6 +357,71 @@ class TestAStaleListIsNotUsedForTheTrend:
         assert 'drive is sulking' in out and 'Traceback' not in out
         assert '雲端硬碟清單' in out, '要指向接手的那盞燈'
 
+
+    def test_one_empty_drive_among_several_does_not_overwrite(self, tmp_path, monkeypatch,
+                                                              capsys):
+        """🔴 2026-12-14 第二輪外部審查：原本只擋「合併後總數為 0」。
+
+        於是「台北 4 萬筆、第二個城市 0 筆」會被寫進去——而少一個城市在月度趨勢
+        上長得就跟「報告變少了」一模一樣。那正是這整個 PR 要消滅的假訊號，
+        只是換了一個入口。
+        """
+        inv = tmp_path / 'pdf_inventory.json'
+        inv.write_text('{"last_scan": "2026-12-01T10:00:00", "pdfs": [{"id": "old"}]}',
+                       encoding='utf-8')
+        monkeypatch.setattr(drive_inventory, 'PDF_INVENTORY_FILE', str(inv))
+        monkeypatch.setattr(drive_inventory, 'get_drive_service', lambda: object())
+        monkeypatch.setattr(drive_inventory, 'list_all_folders', lambda s, d: [])
+        monkeypatch.setattr(drive_inventory, 'list_all_pdfs_with_folder_info',
+                            lambda s, f, d: [] if d == 'empty' else [{'name': 'a.pdf'}])
+
+        pdfs, saved = drive_inventory.scan_and_save(drive_ids=['taipei', 'empty'])
+        assert saved is False, '少一個城市的清單不可以落地'
+        assert 'old' in inv.read_text(encoding='utf-8'), '現有清單被蓋掉了'
+        out = capsys.readouterr().out
+        assert 'empty' in out and '未取得 ≠ 0' in out
+        assert '--allow-empty-drive' in out, '要告訴操作者怎麼放行'
+
+    def test_an_empty_drive_can_be_allowed_explicitly(self, tmp_path, monkeypatch):
+        """剛啟用、還沒有報告的城市：要有出路，否則就變成一盞永遠亮著的燈。"""
+        inv = tmp_path / 'pdf_inventory.json'
+        monkeypatch.setattr(drive_inventory, 'PDF_INVENTORY_FILE', str(inv))
+        monkeypatch.setattr(drive_inventory, 'get_drive_service', lambda: object())
+        monkeypatch.setattr(drive_inventory, 'list_all_folders', lambda s, d: [])
+        monkeypatch.setattr(drive_inventory, 'list_all_pdfs_with_folder_info',
+                            lambda s, f, d: [] if d == 'empty' else [{'name': 'a.pdf'}])
+
+        pdfs, saved = drive_inventory.scan_and_save(
+            drive_ids=['taipei', 'empty'], allow_empty_drives=True)
+        assert saved is True and len(pdfs) == 1
+
+    def test_allowing_empty_drives_still_refuses_an_entirely_empty_result(self, tmp_path,
+                                                                         monkeypatch):
+        """放行旗標不可以變成「把沒量到寫成歸零」的後門。"""
+        inv = tmp_path / 'pdf_inventory.json'
+        inv.write_text('{"last_scan": "2026-12-01T10:00:00", "pdfs": [{"id": "old"}]}',
+                       encoding='utf-8')
+        monkeypatch.setattr(drive_inventory, 'PDF_INVENTORY_FILE', str(inv))
+        monkeypatch.setattr(drive_inventory, 'get_drive_service', lambda: object())
+        monkeypatch.setattr(drive_inventory, 'list_all_folders', lambda s, d: [])
+        monkeypatch.setattr(drive_inventory, 'list_all_pdfs_with_folder_info',
+                            lambda s, f, d: [])
+
+        pdfs, saved = drive_inventory.scan_and_save(
+            drive_ids=['a', 'b'], allow_empty_drives=True)
+        assert saved is False
+        assert 'old' in inv.read_text(encoding='utf-8')
+
+    def test_the_step_passes_the_flag_through(self, monkeypatch):
+        seen = {}
+        monkeypatch.setattr(drive_inventory, 'scan_and_save',
+                            lambda **kw: (seen.update(kw), ([1], True))[1])
+        monkeypatch.setattr(weekly_snapshot, 'check_monthly_activity_trend', lambda **k: None)
+        refresh_pdf_inventory.main([])
+        assert seen == {'allow_empty_drives': False}
+        refresh_pdf_inventory.main(['--allow-empty-drive'])
+        assert seen == {'allow_empty_drives': True}
+
     def test_the_v2_gate_is_never_consulted(self, monkeypatch):
         """這一步從頭到尾不問 v2 能不能用。問了就有機會被擋。"""
         import geobingan_sync.v2_guard as guard
