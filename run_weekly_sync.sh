@@ -5,6 +5,7 @@
 #
 # 執行順序：
 # 1. sync_permits.py - 從台北市政府網站同步最新建案 PDF 到 Google Drive
+# 1.5 refresh_pdf_inventory.py - 重新整理雲端硬碟 PDF 清單 + 月度趨勢（不依賴 v2）
 # 2. upload_pdfs.py - 上傳最近 7 天更新的 PDF 到 geoBingAn Backend
 # 3. generate_permit_tracking_report.py - 生成建照監測追蹤報告
 # 4. 更新線上報告 - 推送到 GitHub 自動更新線上版本
@@ -293,6 +294,28 @@ echo "----------------------------------------" | tee -a "$LOG_FILE"
 if ! python3 -m geobingan_sync.steps.sync_permits 2>&1 | tee -a "$LOG_FILE"; then
     handle_error "步驟1" "同步 PDF 失敗"
     STEP1_FAILED=1
+fi
+
+# 步驟 1.5: 重新整理雲端硬碟 PDF 清單 + 月度監測趨勢
+#
+# 刻意放在這裡：**步驟 1 之後、v2 閘門之前，而且不吃 $V2_SKIPPED、也不吃
+# $STEP1_FAILED**。這一步量的是「雲端硬碟裡現在有什麼」，只要 Google 服務帳號
+# 憑證，一行 v2 都用不到。
+#
+# 原本它長在步驟 2（上傳）的 main() 裡，於是 2026-10-02 `.pause_upload` 一加，
+# 清單就凍結了 74 天，然後在 12/07 發出「2026-11 監測報告下滑 100%（0 份）」的
+# 假警報——同一期間雲端硬碟每個平日都有 40 份以上新報告寫入（ClickUp z956jf7zrd，
+# slayer 12/13 追蹤）。把它掛在任何會被關掉的步驟底下，都會再發生一次。
+#
+# 不讓它擋住整輪：掃描失敗只出聲，不設錯誤旗標——報告本身已經進到雲端硬碟了，
+# 一次 Drive 抖動不該把整輪記成失敗。持續失敗由健檢的「清單庫存新鮮度」接手，
+# 那一項讀 inventory 的 last_scan，所以這個缺口不會再是無聲的。
+echo "" | tee -a "$LOG_FILE"
+echo "🗂️  步驟 1.5: 重新整理雲端硬碟 PDF 清單..." | tee -a "$LOG_FILE"
+echo "----------------------------------------" | tee -a "$LOG_FILE"
+if ! python3 -m geobingan_sync.steps.refresh_pdf_inventory --notify 2>&1 | tee -a "$LOG_FILE"; then
+    echo "⚠️  步驟 1.5 未完成：清單這輪沒有更新（月度趨勢改由健檢的新鮮度那一項盯）" \
+        | tee -a "$LOG_FILE"
 fi
 
 # 如果步驟 1 失敗，跳過後續依賴步驟

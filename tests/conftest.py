@@ -253,6 +253,12 @@ def _no_real_upload_state(monkeypatch, tmp_path_factory):
                         str(d / 'uploaded_to_geobingan_7days.json.lock'))
     monkeypatch.setattr(upload_pdfs, 'HISTORY_FILE', str(d / 'upload_history_all.json'))
     monkeypatch.setattr(upload_pdfs, 'PDF_INVENTORY_FILE', str(d / 'pdf_inventory.json'))
+    # 掃描與落盤已搬到 drive_inventory（2026-12-14）。兩邊都要擋：upload_pdfs 那個
+    # 名字還被 load_state() 讀（判斷 legacy cache 能不能清），而真正寫檔的
+    # save_pdf_inventory() 讀的是 drive_inventory 自己的那一個——只擋前者的話，
+    # 測試會把正式的 state/pdf_inventory.json 覆寫掉。
+    from geobingan_sync import drive_inventory
+    monkeypatch.setattr(drive_inventory, 'PDF_INVENTORY_FILE', str(d / 'pdf_inventory.json'))
 
 
 @pytest.fixture(autouse=True)

@@ -7,12 +7,21 @@
 14 天新增）排在三盞永久亮著的燈後面——這就是永久紅燈的代價。
 
 這一檔釘住三件事：
-  1. 量不到就回 `SKIP`，而且**在發請求之前**就回。
-  2. 「不再檢查」不可以被寫成「已恢復」——後者是斷言問題解決了。
-  3. 「網路就緒」只由**告警通道**決定；被檢查的對象解不到，不等於告警送不出去。
+  1. 「不再檢查」不可以被寫成「已恢復」——後者是斷言問題解決了。
+  2. 「網路就緒」只由**告警通道**決定。
+  3. `check_token` **刻意不閘門**：它是閘門自己的輸入，把它關掉等於把唯一還能
+     動手的那盞燈關掉。
 
-最後三個是**刻意不閘門**的反例。閘門開太大就會被它們抓到——尤其
-`check_token`：它是閘門自己的輸入，把它關掉等於把唯一還能動手的那盞燈關掉。
+**2026-12-14 更新**：`SKIP` 唯一的生產者「解析積壓」已經隨 v2 一起拿掉
+（slayer 於 ClickUp z956jf7zrd 指名），所以驗「它會回 SKIP」的那一組測試跟著
+移除。`SKIP` 的**語意與渲染**仍然驗——那是共用基礎設施，而「量不到」這個狀態
+一定會再出現（下一次是「JWT Token」退場的時候）。
+
+同時移除的還有「被檢查對象」那一群 host：健檢不再對 v2 發任何請求，就沒有東西
+要等它的 DNS。代價記在這裡，不要之後重新發明：**拿掉「API 連線」之後，
+pdf-sync 不再有任何地方能分辨「v2 關站了」和「只是 token 過期」**——
+2026-11-09 就是靠那一項才查出報告停更 10 天的真因是沒換 token、不是關站。
+關站之後這個分辨沒有意義，關站之前有；是 slayer 選擇不要那個訊號。
 """
 import base64
 import json
@@ -52,62 +61,37 @@ def _explode(*a, **kw):
     raise AssertionError('v2 不可用時不應該發出任何請求')
 
 
-# ---------- 1. 量不到就不查 ----------
+# ---------- 1. SKIP 這個狀態本身 ----------
 
-class TestTheBacklogCheckStopsAskingWhenItCannotMeasure:
-
-    def test_it_returns_skip_and_sends_no_request(self, monkeypatch):
-        import requests
-        monkeypatch.setattr(requests, 'get', _explode)
-        monkeypatch.setattr(health_check, '_api_token', _explode)
-        level, msg = health_check.check_parse_backlog(now=T0, reason=REASON)
-        assert level == health_check.SKIP, 'warning 會變成永遠亮著的燈；ok 是假綠燈'
-        assert REASON in msg and '未取得 ≠ 0' in msg
+class TestSkipIsAThirdState:
+    """生產者退場了，狀態還在。`skip` 不可以被當成 ok，也不可以被當成問題。"""
 
     def test_skip_is_neither_ok_nor_a_problem(self):
         assert health_check.SKIP not in ('ok', 'warning', 'error')
 
-    def test_it_still_measures_when_v2_is_usable(self, monkeypatch):
-        """閘門只擋「不可用」那一面，健康的那一面必須照舊量。"""
-        calls = []
+    def test_no_check_produces_skip_right_now(self):
+        """釘住現況：目前沒有任何檢查會回 SKIP（唯一的生產者已隨 v2 移除）。
 
-        class _Resp:
-            status_code = 200
+        這支會在「下一個量不到的檢查」被加進來時失敗——那時候請改成列出它，
+        而不是把它刪掉：這一檔其餘的斷言全是為了那一刻而留的。
 
-            def raise_for_status(self):
-                pass
-
-            def json(self):
-                return {'results': [], 'next': None}
-
-        def fake_get(url, **kw):
-            calls.append(url)
-            return _Resp()
-
-        import requests
-        monkeypatch.setattr(requests, 'get', fake_get)
-        monkeypatch.setattr(health_check, '_api_token', lambda: 'tok')
-        level, msg = health_check.check_parse_backlog(now=T0, reason=None)
-        assert level == 'ok' and calls, 'v2 可用時要真的去問'
-
-    def test_the_rule_comes_from_v2_guard_not_a_local_copy(self, monkeypatch):
-        """判準向 `v2_guard` 要。自己抄一份，兩邊就會在不同時間點改變主意（#126 的教訓）。"""
-        import geobingan_sync.v2_guard as guard
-        monkeypatch.setattr(guard, 'v2_unusable_reason', lambda *a, **k: '問到 v2_guard 了')
-        import requests
-        monkeypatch.setattr(requests, 'get', _explode)
-        monkeypatch.setattr(health_check, '_api_token', _explode)
-        level, msg = health_check.check_parse_backlog(now=T0)
-        assert level == health_check.SKIP and '問到 v2_guard 了' in msg
-
-    def test_a_usable_v2_is_injectable_so_the_default_cannot_hide_a_bug(self, monkeypatch):
-        """`reason=None` 要代表「v2 可用」，不可以被當成「請去算」。"""
-        import geobingan_sync.v2_guard as guard
-        monkeypatch.setattr(guard, 'v2_unusable_reason',
-                            lambda *a, **k: pytest.fail('傳了 None 就不該再去算'))
-        monkeypatch.setattr(health_check, '_api_token', lambda: None)
-        level, msg = health_check.check_parse_backlog(now=T0, reason=None)
-        assert level == 'warning' and '無可用 JWT' in msg
+        **用原始碼判斷，不是把每支檢查叫起來跑**（2026-12-14 審查）：後者會在
+        測試期 shell out 跑 `launchctl`、讀本機 `.env`、讀 CWD 的 `./state/`，
+        結果取決於本機狀態——而這一檔問的是「程式碼裡還有沒有 SKIP 的生產者」。
+        """
+        import ast
+        tree = ast.parse(open(health_check.__file__, encoding='utf-8').read())
+        registered = {fn.__name__ for _name, fn in health_check.DEFAULT_CHECKS
+                      if hasattr(fn, '__name__')}
+        produced = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.FunctionDef) or node.name not in registered:
+                continue
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Name) and sub.id == 'SKIP':
+                    produced.append(node.name)
+                    break
+        assert produced == [], f'有檢查會回 SKIP：{produced}——請更新這一檔的說明'
 
 
 # ---------- 2. 「不再檢查」不是「已恢復」 ----------
@@ -241,60 +225,48 @@ class TestAStoppedCheckIsNotARecovery:
 # ---------- 3. 網路就緒只看告警通道 ----------
 
 class TestReadinessIsAboutTheAlertChannelsOnly:
+    """2026-11-09 分成兩群，2026-12-14 只剩通道這一群（v2 的檢查都拿掉了）。"""
 
-    def test_a_dead_measured_host_does_not_make_the_network_unready(self, monkeypatch, capsys):
-        """關站後 riskmap.today 永遠解不到，但告警一直送得出去——不可以每天報一次。"""
-        monkeypatch.setattr(health_check, 'alert_channel_hosts', lambda: ['api.clickup.com'])
-        monkeypatch.setattr(health_check, 'measured_hosts', lambda: ['riskmap.today'])
-
-        # 逐 host 判斷，不是「清單裡有 clickup 就算就緒」——後者在「兩群合成一份
-        # 清單去等」的回歸下照樣會過（2026-11-09 注入⑥實測漏掉，就是這個毛病）。
-        dead = {'riskmap.today'}
+    def test_readiness_is_decided_per_host_not_by_the_list_containing_one(self, monkeypatch):
+        """逐 host 判斷，不是「清單裡有 clickup 就算就緒」。"""
+        monkeypatch.setattr(health_check, 'alert_channel_hosts',
+                            lambda: ['api.clickup.com', 'smtp.example.com'])
+        dead = {'smtp.example.com'}
 
         def fake_wait(hosts, timeout=0):
             unresolved = [h for h in hosts if h in dead]
             return (not unresolved), unresolved
 
         ready, unresolved = health_check.wait_for_alert_network(wait=fake_wait)
-        out = capsys.readouterr().out
-        assert ready is True, '告警送得出去就算就緒'
-        assert unresolved == ['riskmap.today'], '解不到還是要講，只是不決定 ready'
-        assert '檢查與告警可能失敗' not in out, '舊版那句話在這個情境下是假的'
-        assert '不影響告警送達' in out
+        assert ready is False and unresolved == ['smtp.example.com']
 
     def test_an_unreachable_channel_still_fails_readiness(self, monkeypatch):
         monkeypatch.setattr(health_check, 'alert_channel_hosts', lambda: ['api.clickup.com'])
-        monkeypatch.setattr(health_check, 'measured_hosts', lambda: [])
         ready, unresolved = health_check.wait_for_alert_network(
             wait=lambda hosts, timeout=0: (False, list(hosts)))
         assert ready is False and unresolved == ['api.clickup.com']
 
-    def test_the_measured_host_gets_a_shorter_budget(self, monkeypatch):
+    def test_the_channels_get_the_whole_budget(self, monkeypatch):
         monkeypatch.setattr(health_check, 'alert_channel_hosts', lambda: ['api.clickup.com'])
-        monkeypatch.setattr(health_check, 'measured_hosts', lambda: ['riskmap.today'])
         seen = []
+        health_check.wait_for_alert_network(
+            timeout=90.0,
+            wait=lambda hosts, timeout=0: (seen.append((tuple(hosts), timeout)), (True, []))[1])
+        assert seen == [(('api.clickup.com',), 90.0)]
 
-        def fake_wait(hosts, timeout=0):
-            seen.append((tuple(hosts), timeout))
-            return True, []
+    def test_v2_is_not_waited_for_at_all(self, monkeypatch):
+        """關站後那台主機永遠解不到；健檢已經不打它，就不該再為它等 DNS。
 
-        health_check.wait_for_alert_network(timeout=90.0, wait=fake_wait)
-        budgets = dict((h[0], t) for h, t in seen)
-        assert budgets['api.clickup.com'] == 90.0
-        assert budgets['riskmap.today'] <= health_check.MEASURED_DNS_TIMEOUT < 90.0
-
-    def test_both_groups_are_still_waited_for(self, monkeypatch):
+        釘的是「不會被重新加回來」：只要有人再把被檢查對象塞進等待清單，
+        這支就會看到一個不是告警通道的 host。
+        """
         monkeypatch.setattr(health_check, 'alert_channel_hosts', lambda: ['api.clickup.com'])
-        monkeypatch.setattr(health_check, 'measured_hosts', lambda: ['riskmap.today'])
         seen = []
-
-        def fake_wait(hosts, timeout=0):
-            seen.append(tuple(hosts))
-            return True, []
-
-        health_check.wait_for_alert_network(wait=fake_wait)
-        assert seen == [('api.clickup.com',), ('riskmap.today',)], \
-            '被檢查對象也要等（避開 post-wake DNS race），只是不決定 ready'
+        health_check.wait_for_alert_network(
+            wait=lambda hosts, timeout=0: (seen.append(list(hosts)), (True, []))[1])
+        waited = [h for group in seen for h in group]
+        assert waited == ['api.clickup.com']
+        assert not any('riskmap' in h for h in waited)
 
     def test_an_explicit_host_list_keeps_the_old_meaning(self):
         ready, unresolved = health_check.wait_for_alert_network(
@@ -302,21 +274,23 @@ class TestReadinessIsAboutTheAlertChannelsOnly:
             wait=lambda hosts, timeout=0: (False, list(hosts)))
         assert ready is False and unresolved == ['nope.invalid']
 
-    def test_alert_hosts_still_lists_both_groups(self, monkeypatch):
+    def test_alert_hosts_is_the_channels(self, monkeypatch):
         monkeypatch.setattr(health_check, 'alert_channel_hosts', lambda: ['api.clickup.com'])
-        monkeypatch.setattr(health_check, 'measured_hosts', lambda: ['riskmap.today'])
-        assert health_check.alert_hosts() == ['riskmap.today', 'api.clickup.com']
+        assert health_check.alert_hosts() == ['api.clickup.com']
 
     def test_nothing_to_wait_for_is_ready(self, monkeypatch):
         monkeypatch.setattr(health_check, 'alert_channel_hosts', lambda: [])
-        monkeypatch.setattr(health_check, 'measured_hosts', lambda: [])
         assert health_check.wait_for_alert_network(wait=_explode) == (True, [])
 
 
-# ---------- 4. 刻意不閘門的三個反例 ----------
+# ---------- 4. 刻意不閘門的反例 ----------
 
 class TestTheChecksThatMustNeverBeGated:
-    """閘門開太大的反例。每一項都有「為什麼不能關」的理由，不是漏掉。"""
+    """閘門開太大的反例。理由寫在各支，不是漏掉。
+
+    2026-12-14：原本還有「API 連線」與「上傳暫停／解析預算」兩支反例，
+    那三項檢查都已移除（見模組說明）。
+    """
 
     def test_the_token_check_is_never_gated_by_the_token_being_dead(self, monkeypatch):
         """閘門自己的輸入就是 token 狀態。把這盞燈關掉，就沒有人會去換 token 了。"""
@@ -327,31 +301,70 @@ class TestTheChecksThatMustNeverBeGated:
         assert level == 'error' and health_check.SKIP != level
         assert '重新登入' in msg, '唯一還能動手的那盞燈要留著，而且要說怎麼動手'
 
-    def test_the_api_reachability_check_is_never_gated(self, monkeypatch):
-        """2026-11-09 的教訓：它是唯一能分辨「關站了」和「只是 token 過期」的訊號。
 
-        那天 token 已經死了 9.6 天，而 `riskmap.tw`／`riskmap.today` 都還回 200
-        ——報告停更 10 天的真正原因是沒換 token，不是關站。要是這一項也被同一道
-        閘門關掉，就沒有任何地方會告訴我們這件事。
-        """
-        import geobingan_sync.v2_guard as guard
-        monkeypatch.setattr(guard, 'v2_unusable_reason', lambda *a, **k: REASON)
-        calls = []
+# ---------- 5. 退場的檢查要關成「不再檢查」 ----------
 
-        class _Resp:
-            status_code = 200
+class TestARetiredCheckIsNotARecovery:
+    """🔴 2026-12-14 兩輪審查都抓到，而且抓在本檔第 2 節自稱釘住的那條上。
 
-        import requests
-        monkeypatch.setattr(requests, 'get', lambda url, **kw: (calls.append(url), _Resp())[1])
-        level, msg = health_check.check_api()
-        assert level == 'ok' and calls, '不需要憑證的可達性檢查要照跑'
+    把一項檢查從 `DEFAULT_CHECKS` 拿掉，只是讓它不再出現在 `current` 裡，而
+    `plan_alerts` 對「上一輪有、這一輪沒有」的 key 一律發 `resolved`。於是升級後
+    第一輪會貼「✅ 已恢復：上傳暫停」並且 @ 人——而 `.pause_upload` 還在。
+    """
 
-    def test_the_local_checks_are_never_gated(self, monkeypatch):
-        """`check_pause`／`check_budget` 量的是本機的檔，和 v2 可不可用無關。"""
-        import geobingan_sync.v2_guard as guard
-        import time as _time
-        monkeypatch.setattr(guard, 'v2_unusable_reason', lambda *a, **k: REASON)
-        monkeypatch.setattr(health_check.os.path, 'exists', lambda p: True)
-        monkeypatch.setattr(health_check.os.path, 'getmtime', lambda p: _time.time() - 38 * 86400)
-        level, msg = health_check.check_pause()
-        assert level == 'error' and '--catchup-days' in msg
+    def _state_with(self, tmp_path, keys):
+        import json
+        from geobingan_sync.alert_state import AlertState
+        p = tmp_path / 'alert_state_healthcheck.json'
+        p.write_text(json.dumps({
+            k: {'level': 'error', 'message': f'{k} 的舊訊息',
+                'first_seen': '2026-10-03T08:12:21', 'last_sent': '2026-12-10T08:10:53',
+                'last_seen': '2026-12-14T08:13:39'} for k in keys
+        }), encoding='utf-8')
+        return AlertState(path=p, namespace='healthcheck')
+
+    def test_a_retired_check_closes_as_not_checked(self, tmp_path, capsys):
+        st = self._state_with(tmp_path, ['上傳暫停'])
+        issues, events = health_check.run_health_check(
+            checks=[('假檢查', lambda: ('ok', '好'))], notify=False,
+            alert_state=st, now=T0, network_wait=False)
+        resolved = [e for e in events if e.kind == 'resolved']
+        assert len(resolved) == 1 and resolved[0].key == '上傳暫停'
+        assert resolved[0].note, '沒有理由的 resolved 會被印成「✅ 已恢復」'
+        assert '已退場' in resolved[0].note
+
+    def test_the_message_says_not_checked_not_recovered(self, tmp_path):
+        from geobingan_sync.alert_state import format_events
+        st = self._state_with(tmp_path, ['上傳暫停'])
+        _issues, events = health_check.run_health_check(
+            checks=[('假檢查', lambda: ('ok', '好'))], notify=False,
+            alert_state=st, now=T0, network_wait=False)
+        title, body, _needs = format_events(events, T0)
+        assert '已恢復' not in body and '已恢復' not in title
+        assert '不再檢查：上傳暫停' in body
+
+    def test_every_retired_check_has_a_reason(self):
+        assert health_check.RETIRED_CHECKS, '退場清單空了，關燈的路就斷了'
+        for name, reason in health_check.RETIRED_CHECKS.items():
+            assert reason and 'v2' in reason, f'{name} 的理由要說清楚為什麼不再檢查'
+
+    def test_a_retired_check_is_not_announced_forever(self, tmp_path, capsys):
+        """舊狀態裡沒有它了就不要再印 ⏭️——否則又變成永遠亮著的燈。"""
+        st = self._state_with(tmp_path, [])          # 關過一次之後的狀態
+        health_check.run_health_check(
+            checks=[('假檢查', lambda: ('ok', '好'))], notify=False,
+            alert_state=st, now=T0, network_wait=False)
+        out = capsys.readouterr().out
+        assert '上傳暫停' not in out
+        assert '所有檢查通過' in out, '沒有東西沒查到，就不該說「已執行的檢查」'
+
+    def test_a_retired_name_added_back_is_left_alone(self, tmp_path, capsys):
+        """萬一哪天又把它加回 DEFAULT_CHECKS，退場清單不可以蓋掉真的檢查結果。"""
+        st = self._state_with(tmp_path, ['上傳暫停'])
+        issues, events = health_check.run_health_check(
+            checks=[('上傳暫停', lambda: ('error', '真的又在量了'))], notify=False,
+            alert_state=st, now=T0, network_wait=False)
+        out = capsys.readouterr().out
+        assert '真的又在量了' in out
+        assert '已退場' not in out
+        assert [e.kind for e in events if e.key == '上傳暫停'] != ['resolved']

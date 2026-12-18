@@ -144,7 +144,7 @@ def test_shared_drive_scan_asks_the_server_for_pdfs_only(force_fallback):
     所以能穩定逼出回退路徑。
     """
     from googleapiclient.errors import HttpError
-    from geobingan_sync.steps.upload_pdfs import list_all_pdfs_with_folder_info
+    from geobingan_sync.drive_inventory import list_all_pdfs_with_folder_info
 
     pdf_page = {'files': [{'id': 'p1', 'name': 'a.pdf', 'parents': ['f1'],
                            'modifiedTime': 'x'}]}
@@ -152,7 +152,8 @@ def test_shared_drive_scan_asks_the_server_for_pdfs_only(force_fallback):
               if force_fallback else [pdf_page])
     svc = _FakeService(script)
 
-    result = list_all_pdfs_with_folder_info(svc, [{'id': 'f1', 'name': '110建字第0038號'}])
+    result = list_all_pdfs_with_folder_info(svc, [{'id': 'f1', 'name': '110建字第0038號'}],
+                                        'drive-under-test')
 
     assert [p['name'] for p in result] == ['a.pdf']
     assert len(svc._files.queries) == (2 if force_fallback else 1), (
@@ -464,7 +465,7 @@ def test_scan_fetches_mimetype_so_conflicts_survive(monkeypatch):
     檔名，本機判定看不到矛盾 → 當成正常 PDF 送去解析。這就是 #116 review
     第二輪指出的「衝突訊號沒有跨鏡像保存」的後半段。
     """
-    from geobingan_sync.steps.upload_pdfs import list_all_pdfs_with_folder_info
+    from geobingan_sync.drive_inventory import list_all_pdfs_with_folder_info
     from googleapiclient.errors import HttpError
 
     for force_fallback in (False, True):
@@ -480,7 +481,8 @@ def test_scan_fetches_mimetype_so_conflicts_survive(monkeypatch):
             return orig_list(**kw)
 
         svc._files.list = _list
-        list_all_pdfs_with_folder_info(svc, [{'id': 'f1', 'name': '110建字第0038號'}])
+        list_all_pdfs_with_folder_info(svc, [{'id': 'f1', 'name': '110建字第0038號'}],
+                                        'drive-under-test')
         for f in svc._files.fields:
             assert 'mimeType' in f, (
                 f'掃描沒取 mimeType（fallback={force_fallback}），'

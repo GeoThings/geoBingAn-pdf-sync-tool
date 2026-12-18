@@ -1,0 +1,633 @@
+"""雲端硬碟 PDF 清單不可以跟著 v2 的步驟一起停。
+
+🔴 2026-12-14 查到的缺口（ClickUp z956jf7zrd，slayer 12/13 追蹤）：
+
+`state/pdf_inventory.json` 是月度監測趨勢告警唯一的資料源，而寫它的程式碼原本
+長在 `steps/upload_pdfs.py` 的 `main()` 裡——也就是**步驟 2（上傳到 v2）**。
+2026-10-02 `.pause_upload` 一加上去，掃描就停了，清單凍結在 **2026-10-01 12:09**，
+整整 74 天。趨勢檢查本身又長在 `weekly_snapshot.main()` 的 v2 閘門後面。
+
+兩個毛病疊起來的後果不是「少一份檔案」，而是**假訊號**：清單裡 2026-10、2026-11
+都是 0，於是 12/07 那輪照 (8月691＋9月478＋10月0)/3≈390 的基準發出
+「2026-11 監測報告下滑 100%（0 份）」——而同一期間雲端硬碟每個平日都有 40 份
+以上新報告寫入。這是這個 repo 的老毛病第三次：**未取得 ≠ 0**。
+
+所以這一檔釘住四件事：
+  1. 掃描與落盤那支模組**碰不到 v2**（沒有 token、沒有 v2 設定、沒有 v2 host）。
+  2. 排程腳本裡那一步**不在任何 if 分支底下**——不吃 `$V2_SKIPPED`，也不吃
+     `$STEP1_FAILED`。放在任何會被關掉的步驟底下，都會再發生一次。
+  3. 清單這輪沒更新就**不要拿它算趨勢**（那正是 12/07 那則假警報的成因）。
+  4. 趨勢檢查只有**一個**呼叫端。兩個呼叫端＝兩份進度，遲早有一份漏掉。
+"""
+import json
+import os
+import re
+import sys
+import tokenize
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from geobingan_sync import drive_inventory
+from geobingan_sync.steps import refresh_pdf_inventory, weekly_snapshot
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPT = os.path.join(ROOT, 'run_weekly_sync.sh')
+
+
+def code_only(text: str) -> str:
+    """只留可執行的行（與 test_v2_gate.py 同一個理由：註解會讓斷言兩頭誤判）。"""
+    return '\n'.join(l for l in text.splitlines() if not l.lstrip().startswith('#'))
+
+
+def python_code_only(path: str) -> str:
+    """Python 版：註解**和 docstring** 都要拿掉。
+
+    只濾 `#` 開頭的行不夠——這幾支模組的 docstring 裡就寫著 `riskmap`、
+    `upload_pdfs`、`SHARED_DRIVE_ID`（那正是它們該寫的：為什麼搬家）。
+    拿字串去撞原始碼而不分程式與說明，兩個方向都會判錯。
+    """
+    out = []
+    prev = tokenize.NEWLINE
+    with open(path, 'rb') as f:
+        for tok in tokenize.tokenize(f.readline):
+            if tok.type == tokenize.COMMENT:
+                continue
+            if tok.type == tokenize.STRING and prev in (
+                    tokenize.NEWLINE, tokenize.NL, tokenize.INDENT,
+                    tokenize.DEDENT, tokenize.ENCODING):
+                continue                      # 語句開頭的字串＝docstring
+            if tok.type not in (tokenize.NL, tokenize.NEWLINE, tokenize.INDENT,
+                                tokenize.DEDENT, tokenize.ENCODING,
+                                tokenize.ENDMARKER):
+                out.append(tok.string)
+            prev = tok.type
+    return '\n'.join(out)
+
+
+# ---------- 1. 掃描那支碰不到 v2 ----------
+
+class TestTheScannerCannotTouchV2:
+
+    def test_the_module_names_no_v2_host_or_credential(self):
+        src = python_code_only(drive_inventory.__file__)
+        for forbidden in ('riskmap', 'v2_guard', 'JWT_TOKEN', 'REFRESH_TOKEN',
+                          'GEOBINGAN_API_URL', 'GEOBINGAN_REFRESH_URL'):
+            assert forbidden not in src, \
+                f'{forbidden} 又回到掃描模組裡了——它一回來，清單就會再跟著 v2 停一次'
+
+    def test_it_does_not_import_the_upload_step(self):
+        """反過來也要擋：上傳那支一匯入就讀 v2 設定、還會印認證訊息。"""
+        src = python_code_only(drive_inventory.__file__)
+        assert 'upload_pdfs' not in src
+
+    def test_the_upload_step_depends_on_the_scanner_not_the_other_way_round(self):
+        from geobingan_sync.steps import upload_pdfs
+        assert upload_pdfs.list_all_folders is drive_inventory.list_all_folders
+        assert upload_pdfs.PDF_INVENTORY_FILE == drive_inventory.PDF_INVENTORY_FILE
+
+    def test_the_inventory_has_exactly_one_writer(self):
+        """步驟 2 不可以再寫這份清單。
+
+        2026-12-14 審查抓到：它的掃描範圍是「本次 city 的硬碟」（`main(city=...)`
+        會覆寫 SHARED_DRIVE_ID），寫下去就把步驟 1.5 那份（全部啟用城市）蓋成單一
+        城市的，而且這條路徑上沒有「0 筆不覆寫」那道保護。
+        """
+        hits = []
+        own = os.path.join('geobingan_sync', 'drive_inventory.py')
+        for dirpath, _dirs, files in os.walk(os.path.join(ROOT, 'geobingan_sync')):
+            for name in files:
+                if not name.endswith('.py'):
+                    continue
+                path = os.path.join(dirpath, name)
+                rel = os.path.relpath(path, ROOT)
+                if rel == own:
+                    continue                      # 定義在這裡，不算呼叫
+                for i, line in enumerate(open(path, encoding='utf-8'), 1):
+                    if 'save_pdf_inventory(' in line and not line.lstrip().startswith('#'):
+                        hits.append(f'{rel}:{i}')
+        # 唯一的呼叫點在 drive_inventory.scan_and_save() 裡面（已排除），
+        # 所以這裡應該一個都找不到。步驟 2 以前就是在這裡多寫一次。
+        assert hits == [], f'inventory 不該有第二個寫入者：{hits}'
+
+    def test_the_credentials_path_is_resolved_at_call_time_not_import_time(self, monkeypatch):
+        """🔴 2026-12-14 外部審查：`.env` 是 config 匯入時才載入的。
+
+        原本在模組層就讀 `os.environ['GOOGLE_CREDENTIALS']`，於是**只寫在 .env 裡**
+        的自訂金鑰路徑會被忽略——而舊的上傳入口先載 config，所以同一台機器上
+        步驟 2 正常、步驟 1.5 指回 repo 根目錄然後死掉。
+        """
+        assert not hasattr(drive_inventory, 'SERVICE_ACCOUNT_FILE'), \
+            '匯入時就定案的常數又回來了'
+        import geobingan_sync.config as config
+        monkeypatch.setattr(config, 'GOOGLE_CREDENTIALS', '/tmp/from-dotenv.json',
+                            raising=False)
+        assert drive_inventory.service_account_file() == '/tmp/from-dotenv.json'
+
+    def test_the_health_check_does_not_drag_in_google_at_import(self):
+        """健檢是最後一道防線：google 套件壞掉不該讓它整支起不來。
+
+        它只為了拿 `PDF_INVENTORY_FILE` 就會匯入 drive_inventory，所以那支的
+        google 匯入一律放在用到的函式裡（2026-12-14 審查：PR 分支原本會在
+        import health_check 時載入 40 個 google* 模組，main 分支是 0 個）。
+        """
+        import ast
+        tree = ast.parse(open(drive_inventory.__file__, encoding='utf-8').read())
+        module_level = []
+        for node in tree.body:                    # 只看模組層，不看函式裡的
+            if isinstance(node, ast.Import):
+                module_level += [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                module_level.append(node.module or '')
+        offenders = [m for m in module_level
+                     if m.split('.')[0] in ('google', 'googleapiclient')]
+        assert offenders == [], f'google 套件又回到模組層了：{offenders}'
+
+    def test_every_enabled_city_drive_is_scanned(self, monkeypatch):
+        """`sync_permits`／`upload_pdfs` 都走 get_enabled_cities，這一步也要。
+
+        「少掃一個城市」在月度趨勢的輸出上長得跟「報告變少了」一模一樣。
+        """
+        import geobingan_sync.city_config as cc
+        monkeypatch.setattr(cc, 'get_enabled_cities',
+                            lambda: [{'id': 'a', 'shared_drive_id': 'drive-a'},
+                                     {'id': 'b', 'shared_drive_id': 'drive-b'}])
+        monkeypatch.setattr(cc, 'resolve_city', lambda c: c)
+        assert drive_inventory.enabled_drive_ids() == ['drive-a', 'drive-b']
+
+        seen = []
+        monkeypatch.setattr(drive_inventory, 'get_drive_service', lambda: object())
+        monkeypatch.setattr(drive_inventory, 'list_all_folders',
+                            lambda s, d: (seen.append(d), [])[1])
+        monkeypatch.setattr(drive_inventory, 'list_all_pdfs_with_folder_info',
+                            lambda s, f, d: [{'id': d}])
+        monkeypatch.setattr(drive_inventory, 'save_pdf_inventory', lambda p, path=None: True)
+        pdfs, saved = drive_inventory.scan_and_save()
+        assert seen == ['drive-a', 'drive-b']
+        assert [p['id'] for p in pdfs] == ['drive-a', 'drive-b'], '兩個硬碟要合併'
+
+    def test_a_partial_scan_is_not_written(self, monkeypatch):
+        """其中一個硬碟掃到一半出錯 → 不寫半份清單（少一個城市＝假的下滑）。"""
+        monkeypatch.setattr(drive_inventory, 'enabled_drive_ids', lambda: ['a', 'b'])
+        monkeypatch.setattr(drive_inventory, 'get_drive_service', lambda: object())
+        monkeypatch.setattr(drive_inventory, 'list_all_folders', lambda s, d: [])
+
+        def _pdfs(s, f, d):
+            if d == 'b':
+                raise RuntimeError('drive b exploded')
+            return [{'id': 'a1'}]
+
+        monkeypatch.setattr(drive_inventory, 'list_all_pdfs_with_folder_info', _pdfs)
+        wrote = []
+        monkeypatch.setattr(drive_inventory, 'save_pdf_inventory',
+                            lambda p, path=None: wrote.append(p))
+        with pytest.raises(RuntimeError):
+            drive_inventory.scan_and_save()
+        assert wrote == []
+
+    def test_the_upload_step_shares_the_drive_id_rule(self):
+        """空字串硬碟 ID 的判斷只有一份，不是兩份（審查：原本只修了搬家後那半）。"""
+        src = python_code_only(
+            os.path.join(ROOT, 'geobingan_sync', 'steps', 'upload_pdfs.py'))
+        assert 'default_shared_drive_id' in src
+        assert "SHARED_DRIVE_ID'," not in src, '又抄了第二份 fallback'
+
+    def test_an_empty_config_value_is_not_an_answer(self, monkeypatch):
+        """🔴 2026-12-14 worktree 實測：`.env` 不在時 config 給的是 `''`。
+
+        原本（upload_pdfs）只接 `ImportError`，於是空字串一路傳到 Drive API 變成
+        `driveId=`，換回一個看不出原因的 403。空字串要當成「沒設定」。
+        """
+        import geobingan_sync.config as config
+        monkeypatch.setattr(config, 'SHARED_DRIVE_ID', '', raising=False)
+        monkeypatch.delenv('SHARED_DRIVE_ID', raising=False)
+        assert drive_inventory.default_shared_drive_id() == \
+            drive_inventory.FALLBACK_SHARED_DRIVE_ID
+
+    def test_the_environment_wins_over_the_fallback(self, monkeypatch):
+        import geobingan_sync.config as config
+        monkeypatch.setattr(config, 'SHARED_DRIVE_ID', '', raising=False)
+        monkeypatch.setenv('SHARED_DRIVE_ID', 'from-env')
+        assert drive_inventory.default_shared_drive_id() == 'from-env'
+
+    def test_the_drive_id_is_passed_in_not_read_from_a_global(self):
+        """上傳那支會用 `global SHARED_DRIVE_ID` 覆寫成 city 的值。
+
+        搬家後若掃描函式仍讀自己模組的全域，多城市會靜默掃到錯的 drive——
+        而「掃到錯的 drive」在輸出上長得跟「這個 drive 是空的」一模一樣。
+        """
+        import inspect
+        for fn in (drive_inventory.list_all_folders,
+                   drive_inventory.list_all_pdfs_with_folder_info):
+            assert 'shared_drive_id' in inspect.signature(fn).parameters, fn.__name__
+        # 模組層不准有這個名字：有的話，掃描函式遲早會「順手」讀它
+        assert not hasattr(drive_inventory, 'SHARED_DRIVE_ID')
+
+
+    def test_a_relative_credentials_path_is_anchored_to_the_repo(self, monkeypatch):
+        """複審 N1：`config.GOOGLE_CREDENTIALS` 的預設是 `'./credentials.json'`。
+
+        它永遠非空，所以後面的 `or` 都是死碼，而預設路徑會從「絕對」悄悄變成
+        「相對 CWD」。排程那條路徑有 `cd "$SCRIPT_DIR"` 所以看不出來，從別的目錄
+        手動跑就會找不到金鑰，而錯誤訊息還指著一個相對路徑。
+        """
+        import geobingan_sync.config as config
+        monkeypatch.setattr(config, 'GOOGLE_CREDENTIALS', './credentials.json',
+                            raising=False)
+        resolved = drive_inventory.service_account_file()
+        assert os.path.isabs(resolved), f'相對路徑沒有被接起來：{resolved}'
+        assert resolved == str(drive_inventory.REPO_ROOT / 'credentials.json')
+
+    def test_an_absolute_credentials_path_is_left_alone(self, monkeypatch):
+        import geobingan_sync.config as config
+        monkeypatch.setattr(config, 'GOOGLE_CREDENTIALS', '/etc/keys/sa.json',
+                            raising=False)
+        assert drive_inventory.service_account_file() == '/etc/keys/sa.json'
+
+    def test_multiple_drives_tag_their_source(self, monkeypatch):
+        """合併多個硬碟時，來源不可以消失（複審 N2 的那一半）。"""
+        monkeypatch.setattr(drive_inventory, 'get_drive_service', lambda: object())
+        monkeypatch.setattr(drive_inventory, 'list_all_folders', lambda s, d: [])
+        monkeypatch.setattr(drive_inventory, 'list_all_pdfs_with_folder_info',
+                            lambda s, f, d: [{'name': 'x.pdf', 'folder_name': '110建字第1號'}])
+        monkeypatch.setattr(drive_inventory, 'save_pdf_inventory', lambda p, path=None: True)
+
+        pdfs, _ = drive_inventory.scan_and_save(drive_ids=['d1', 'd2'])
+        assert [p['drive_id'] for p in pdfs] == ['d1', 'd2']
+
+        single, _ = drive_inventory.scan_and_save(drive_ids=['d1'])
+        assert 'drive_id' not in single[0], \
+            '單一硬碟不要加欄位——4 萬多筆的清單已經 10 MB 了'
+
+# ---------- 2. 排程腳本裡那一步不在任何分支底下 ----------
+
+def _depth_at(lines, needle):
+    """回傳含 needle 那一行所在的 if/case/loop 巢狀深度（0＝最外層）。"""
+    depth = 0
+    for line in lines:
+        stripped = line.strip()
+        if needle in line:
+            return depth
+        if re.match(r'^(if|case)\b', stripped) or re.match(r'^(for|while|until)\b', stripped):
+            depth += 1
+        elif re.match(r'^(fi|esac|done)\b', stripped):
+            depth -= 1
+    raise AssertionError(f'腳本裡找不到 {needle}')
+
+
+class TestTheStepIsNotGated:
+
+    def test_the_refresh_step_runs_at_the_top_level(self):
+        lines = code_only(open(SCRIPT, encoding='utf-8').read()).splitlines()
+        depth = _depth_at(lines, 'geobingan_sync.steps.refresh_pdf_inventory')
+        assert depth == 0, (
+            f'步驟 1.5 被包進第 {depth} 層分支裡了。它只要跟任何旗標綁在一起，'
+            '清單就會在那個旗標亮起來的時候再凍結一次（2026-10-02 就是這樣）。')
+
+    def test_it_comes_after_step_one_and_before_the_v2_gate(self):
+        code = code_only(open(SCRIPT, encoding='utf-8').read())
+        i_step1 = code.index('geobingan_sync.steps.sync_permits')
+        i_refresh = code.index('geobingan_sync.steps.refresh_pdf_inventory')
+        i_gate = code.index('STEP1_FAILED -ne 0')
+        i_upload = code.index('geobingan_sync.steps.upload_pdfs')
+        assert i_step1 < i_refresh < i_gate < i_upload, \
+            '順序要是「步驟 1 → 清單 → 依賴步驟的跳過判斷 → 上傳」'
+
+    def test_the_script_does_not_check_v2_before_refreshing(self):
+        """步驟 1 與步驟 1.5 之間不可以出現 v2 的判斷。"""
+        code = code_only(open(SCRIPT, encoding='utf-8').read())
+        between = code[code.index('geobingan_sync.steps.sync_permits'):
+                       code.index('geobingan_sync.steps.refresh_pdf_inventory')]
+        assert 'V2_SKIPPED' not in between and 'v2_usable' not in between
+
+
+# ---------- 3. 清單沒更新就不要算趨勢 ----------
+
+class TestAStaleListIsNotUsedForTheTrend:
+
+    def test_a_failed_scan_skips_the_trend_and_reports_it(self, monkeypatch):
+        monkeypatch.setattr(drive_inventory, 'scan_and_save',
+                            lambda *a, **k: ([{'id': 'p1'}], False))
+        called = []
+        monkeypatch.setattr(weekly_snapshot, 'check_monthly_activity_trend',
+                            lambda **k: called.append(k))
+        rc = refresh_pdf_inventory.main([])
+        assert rc == 1, '沒更新就不是成功'
+        assert called == [], '拿凍結的清單算出來的「下滑」就是 12/07 那則假警報'
+
+    def test_a_good_scan_runs_the_trend_with_notify(self, monkeypatch):
+        monkeypatch.setattr(drive_inventory, 'scan_and_save',
+                            lambda *a, **k: ([{'id': 'p1'}], True))
+        called = []
+        monkeypatch.setattr(weekly_snapshot, 'check_monthly_activity_trend',
+                            lambda **k: called.append(k))
+        assert refresh_pdf_inventory.main(['--notify']) == 0
+        assert called == [{'notify': True}]
+
+    def test_an_empty_scan_does_not_overwrite_the_only_copy(self, tmp_path, monkeypatch):
+        """掃到 0 筆是「沒量到」，不是「硬碟空了」。
+
+        覆蓋上去的話，月度趨勢會從「停更」變成「歸零」——那比停更更糟，因為
+        歸零看起來像一個真的訊號。
+        """
+        inv = tmp_path / 'pdf_inventory.json'
+        inv.write_text('{"last_scan": "2026-12-01T10:00:00", "pdfs": [{"id": "old"}]}',
+                       encoding='utf-8')
+        monkeypatch.setattr(drive_inventory, 'PDF_INVENTORY_FILE', str(inv))
+        monkeypatch.setattr(drive_inventory, 'get_drive_service', lambda: object())
+        monkeypatch.setattr(drive_inventory, 'list_all_folders', lambda s, d: [])
+        monkeypatch.setattr(drive_inventory, 'list_all_pdfs_with_folder_info',
+                            lambda s, f, d: [])
+
+        pdfs, saved = drive_inventory.scan_and_save(drive_ids=['d'])
+        assert (pdfs, saved) == ([], False)
+        assert 'old' in inv.read_text(encoding='utf-8'), '唯一一份清單被 0 筆蓋掉了'
+
+    def test_a_crashing_scan_is_reported_without_a_traceback(self, monkeypatch, capsys):
+        """Drive 抖一下不該把整輪記成失敗，但也不可以安靜。"""
+        def _boom(*a, **k):
+            raise RuntimeError('drive is sulking')
+
+        monkeypatch.setattr(drive_inventory, 'scan_and_save', _boom)
+        called = []
+        monkeypatch.setattr(weekly_snapshot, 'check_monthly_activity_trend',
+                            lambda **k: called.append(k))
+        rc = refresh_pdf_inventory.main([])
+        out = capsys.readouterr().out
+        assert rc == 1 and called == []
+        assert 'drive is sulking' in out and 'Traceback' not in out
+        assert '雲端硬碟清單' in out, '要指向接手的那盞燈'
+
+
+    def test_one_empty_drive_among_several_does_not_overwrite(self, tmp_path, monkeypatch,
+                                                              capsys):
+        """🔴 2026-12-14 第二輪外部審查：原本只擋「合併後總數為 0」。
+
+        於是「台北 4 萬筆、第二個城市 0 筆」會被寫進去——而少一個城市在月度趨勢
+        上長得就跟「報告變少了」一模一樣。那正是這整個 PR 要消滅的假訊號，
+        只是換了一個入口。
+        """
+        inv = tmp_path / 'pdf_inventory.json'
+        inv.write_text('{"last_scan": "2026-12-01T10:00:00", "pdfs": [{"id": "old"}]}',
+                       encoding='utf-8')
+        monkeypatch.setattr(drive_inventory, 'PDF_INVENTORY_FILE', str(inv))
+        monkeypatch.setattr(drive_inventory, 'get_drive_service', lambda: object())
+        monkeypatch.setattr(drive_inventory, 'list_all_folders', lambda s, d: [])
+        monkeypatch.setattr(drive_inventory, 'list_all_pdfs_with_folder_info',
+                            lambda s, f, d: [] if d == 'empty' else [{'name': 'a.pdf'}])
+
+        pdfs, saved = drive_inventory.scan_and_save(drive_ids=['taipei', 'empty'])
+        assert saved is False, '少一個城市的清單不可以落地'
+        assert 'old' in inv.read_text(encoding='utf-8'), '現有清單被蓋掉了'
+        out = capsys.readouterr().out
+        assert 'empty' in out and '未取得 ≠ 0' in out
+        assert '--allow-empty-drive' in out, '要告訴操作者怎麼放行'
+
+    def test_an_empty_drive_can_be_allowed_when_it_is_named_and_new(self, tmp_path,
+                                                                    monkeypatch):
+        """剛啟用、還沒有報告的城市：要有出路，否則就變成一盞永遠亮著的燈。"""
+        inv = tmp_path / 'pdf_inventory.json'
+        inv.write_text(json.dumps({'last_scan': '2026-12-13T10:00:00', 'pdfs': [
+            {'name': 'a.pdf', 'folder_name': '110建字第0001號', 'drive_id': 'taipei'},
+        ]}), encoding='utf-8')
+        monkeypatch.setattr(drive_inventory, 'PDF_INVENTORY_FILE', str(inv))
+        monkeypatch.setattr(drive_inventory, 'get_drive_service', lambda: object())
+        monkeypatch.setattr(drive_inventory, 'list_all_folders', lambda s, d: [])
+        monkeypatch.setattr(drive_inventory, 'list_all_pdfs_with_folder_info',
+                            lambda s, f, d: [] if d == 'newcity' else
+                            [{'name': 'a.pdf', 'folder_name': '110建字第0001號'}])
+
+        pdfs, saved = drive_inventory.scan_and_save(
+            drive_ids=['taipei', 'newcity'], allow_empty_drives=['newcity'])
+        assert saved is True and len(pdfs) == 1
+
+    def test_the_flag_does_not_release_a_drive_that_had_data(self, tmp_path, monkeypatch,
+                                                             capsys):
+        """🔴 2026-12-14 第三輪外部審查：原本是一個布林的**全放行**。
+
+        於是操作者為了剛啟用的 C 城市加上旗標時，同一輪碰巧掃到 0 筆的 B 硬碟也被
+        一起放過——實測：舊清單 A 60 筆＋B 20 筆，帶旗標後寫進去只剩 A 的 60 筆，
+        B 整個消失，健檢還回 ok、趨勢印出「11 月 0 份、下滑 100%」。
+        那正是把「未取得」寫成「歸零」，而且新的掃描時間會把缺口蓋掉。
+        """
+        inv = tmp_path / 'pdf_inventory.json'
+        inv.write_text(json.dumps({'last_scan': '2026-12-13T10:00:00', 'pdfs': [
+            {'name': 'a.pdf', 'folder_name': '110建字第0001號', 'drive_id': 'taipei'},
+            {'name': 'b.pdf', 'folder_name': '120建字第0002號', 'drive_id': 'kaohsiung'},
+        ]}), encoding='utf-8')
+        monkeypatch.setattr(drive_inventory, 'PDF_INVENTORY_FILE', str(inv))
+        monkeypatch.setattr(drive_inventory, 'get_drive_service', lambda: object())
+        monkeypatch.setattr(drive_inventory, 'list_all_folders', lambda s, d: [])
+        monkeypatch.setattr(drive_inventory, 'list_all_pdfs_with_folder_info',
+                            lambda s, f, d: [{'name': 'a.pdf',
+                                              'folder_name': '110建字第0001號'}]
+                            if d == 'taipei' else [])
+
+        # 操作者只想放行新城市，但高雄這一輪也掃到 0 筆
+        pdfs, saved = drive_inventory.scan_and_save(
+            drive_ids=['taipei', 'kaohsiung', 'newcity'],
+            allow_empty_drives=['newcity'])
+        assert saved is False, '昨天還有資料的硬碟被一起放行了'
+        assert 'kaohsiung' in inv.read_text(encoding='utf-8'), '高雄的資料不見了'
+        out = capsys.readouterr().out
+        assert 'kaohsiung' in out and '還有它的資料' in out
+
+    def test_a_named_drive_that_had_data_is_still_blocked(self, tmp_path, monkeypatch,
+                                                          capsys):
+        """即使**指名**了，只要現有清單裡還有它的紀錄就不放行。
+
+        這支是刻意隔離那一道：上面那支的高雄沒被指名，所以是被「未指名」擋下的，
+        根本沒走到「曾經有資料」這條（2026-12-14 注入②當場抓到我的測試漏洞）。
+        """
+        inv = tmp_path / 'pdf_inventory.json'
+        inv.write_text(json.dumps({'last_scan': '2026-12-13T10:00:00', 'pdfs': [
+            {'name': 'a.pdf', 'folder_name': '110建字第0001號', 'drive_id': 'taipei'},
+            {'name': 'b.pdf', 'folder_name': '120建字第0002號', 'drive_id': 'kaohsiung'},
+        ]}), encoding='utf-8')
+        monkeypatch.setattr(drive_inventory, 'PDF_INVENTORY_FILE', str(inv))
+        monkeypatch.setattr(drive_inventory, 'get_drive_service', lambda: object())
+        monkeypatch.setattr(drive_inventory, 'list_all_folders', lambda s, d: [])
+        monkeypatch.setattr(drive_inventory, 'list_all_pdfs_with_folder_info',
+                            lambda s, f, d: [{'name': 'a.pdf',
+                                              'folder_name': '110建字第0001號'}]
+                            if d == 'taipei' else [])
+
+        pdfs, saved = drive_inventory.scan_and_save(
+            drive_ids=['taipei', 'kaohsiung'], allow_empty_drives=['kaohsiung'])
+        assert saved is False, '指名了也不該放行一個昨天還有資料的硬碟'
+        assert '還有它的資料' in capsys.readouterr().out
+        assert 'kaohsiung' in inv.read_text(encoding='utf-8')
+
+    def test_an_unnamed_drive_is_not_released_by_someone_elses_flag(self, tmp_path,
+                                                                   monkeypatch):
+        """放行要指名。沒被指名的硬碟掃到 0 筆，照樣擋。"""
+        inv = tmp_path / 'pdf_inventory.json'
+        inv.write_text(json.dumps({'last_scan': '2026-12-13T10:00:00', 'pdfs': [
+            {'name': 'a.pdf', 'folder_name': '110建字第0001號', 'drive_id': 'taipei'},
+        ]}), encoding='utf-8')
+        monkeypatch.setattr(drive_inventory, 'PDF_INVENTORY_FILE', str(inv))
+        monkeypatch.setattr(drive_inventory, 'get_drive_service', lambda: object())
+        monkeypatch.setattr(drive_inventory, 'list_all_folders', lambda s, d: [])
+        monkeypatch.setattr(drive_inventory, 'list_all_pdfs_with_folder_info',
+                            lambda s, f, d: [{'name': 'a.pdf',
+                                              'folder_name': '110建字第0001號'}]
+                            if d == 'taipei' else [])
+        pdfs, saved = drive_inventory.scan_and_save(
+            drive_ids=['taipei', 'brandnew'], allow_empty_drives=['someoneelse'])
+        assert saved is False
+
+    def test_an_untagged_inventory_blocks_release_because_it_cannot_be_attributed(
+            self, tmp_path, monkeypatch, capsys):
+        """單一硬碟掃出來的清單不帶 drive_id，所以無法歸屬——不能放行。
+
+        現在正式那份就是這樣（43,925 筆、全部沒有 drive_id）。
+        """
+        inv = tmp_path / 'pdf_inventory.json'
+        inv.write_text(json.dumps({'last_scan': '2026-12-13T10:00:00', 'pdfs': [
+            {'name': 'a.pdf', 'folder_name': '110建字第0001號'},
+        ]}), encoding='utf-8')
+        monkeypatch.setattr(drive_inventory, 'PDF_INVENTORY_FILE', str(inv))
+        monkeypatch.setattr(drive_inventory, 'get_drive_service', lambda: object())
+        monkeypatch.setattr(drive_inventory, 'list_all_folders', lambda s, d: [])
+        monkeypatch.setattr(drive_inventory, 'list_all_pdfs_with_folder_info',
+                            lambda s, f, d: [{'name': 'a.pdf',
+                                              'folder_name': '110建字第0001號'}]
+                            if d == 'taipei' else [])
+        pdfs, saved = drive_inventory.scan_and_save(
+            drive_ids=['taipei', 'newcity'], allow_empty_drives=['newcity'])
+        assert saved is False
+        assert '無法確認' in capsys.readouterr().out
+
+    def test_allowing_empty_drives_still_refuses_an_entirely_empty_result(self, tmp_path,
+                                                                         monkeypatch):
+        """放行旗標不可以變成「把沒量到寫成歸零」的後門。"""
+        inv = tmp_path / 'pdf_inventory.json'
+        inv.write_text(json.dumps({'last_scan': '2026-12-01T10:00:00', 'pdfs': [
+            {'name': 'old.pdf', 'folder_name': '110建字第0001號', 'drive_id': 'x'},
+        ]}), encoding='utf-8')
+        monkeypatch.setattr(drive_inventory, 'PDF_INVENTORY_FILE', str(inv))
+        monkeypatch.setattr(drive_inventory, 'get_drive_service', lambda: object())
+        monkeypatch.setattr(drive_inventory, 'list_all_folders', lambda s, d: [])
+        monkeypatch.setattr(drive_inventory, 'list_all_pdfs_with_folder_info',
+                            lambda s, f, d: [])
+
+        pdfs, saved = drive_inventory.scan_and_save(
+            drive_ids=['a', 'b'], allow_empty_drives=['a', 'b'])
+        assert saved is False
+        assert 'old.pdf' in inv.read_text(encoding='utf-8')
+
+    def test_the_step_passes_the_named_drives_through(self, monkeypatch):
+        seen = {}
+        monkeypatch.setattr(drive_inventory, 'scan_and_save',
+                            lambda **kw: (seen.update(kw), ([1], True))[1])
+        monkeypatch.setattr(weekly_snapshot, 'check_monthly_activity_trend', lambda **k: None)
+        refresh_pdf_inventory.main([])
+        assert seen == {'allow_empty_drives': []}
+        refresh_pdf_inventory.main(['--allow-empty-drive', 'newcity'])
+        assert seen == {'allow_empty_drives': ['newcity']}
+
+    def test_an_unreadable_inventory_blocks_release(self, tmp_path, monkeypatch, capsys):
+        """🔴 2026-12-14 第四輪外部審查：**清單損毀時反而最容易放行**。
+
+        `drives_with_existing_records()` 讀不到就回 `(set(), False)`，而呼叫端把它
+        讀成「確認沒有既有資料」。實測（Codex）：把正式 43,925 筆分流、11 月的 690 筆
+        分給 B，清單可讀時 saved=False，清單損毀時 saved=True、只剩 43,235 筆，
+        健檢回 ok、趨勢印「2026-11 = 0、下滑 100%」。
+        「讀不到」和「確認沒有」必須分開——沒查過不算通過。
+        """
+        inv = tmp_path / 'pdf_inventory.json'
+        inv.write_text('{ not json', encoding='utf-8')
+        monkeypatch.setattr(drive_inventory, 'PDF_INVENTORY_FILE', str(inv))
+        monkeypatch.setattr(drive_inventory, 'get_drive_service', lambda: object())
+        monkeypatch.setattr(drive_inventory, 'list_all_folders', lambda s, d: [])
+        monkeypatch.setattr(drive_inventory, 'list_all_pdfs_with_folder_info',
+                            lambda s, f, d: [{'name': 'a.pdf',
+                                              'folder_name': '110建字第0001號'}]
+                            if d == 'taipei' else [])
+        pdfs, saved = drive_inventory.scan_and_save(
+            drive_ids=['taipei', 'newcity'], allow_empty_drives=['newcity'])
+        assert saved is False
+        assert '讀不到或內容不可用' in capsys.readouterr().out
+
+    def test_attribution_distinguishes_unknown_from_none(self, tmp_path):
+        """三種狀態要分得開：確認沒有、無法歸屬、問不準。"""
+        f = tmp_path / 'inv.json'
+        import json as _json
+
+        f.write_text(_json.dumps({'pdfs': [
+            {'name': 'a.pdf', 'folder_name': 'x', 'drive_id': 'taipei'}]}), encoding='utf-8')
+        assert drive_inventory.drives_with_existing_records(str(f)) == ({'taipei'}, False, True)
+
+        f.write_text(_json.dumps({'pdfs': [{'name': 'a.pdf', 'folder_name': 'x'}]}),
+                     encoding='utf-8')
+        assert drive_inventory.drives_with_existing_records(str(f)) == (set(), True, True)
+
+        f.write_text('{ not json', encoding='utf-8')
+        assert drive_inventory.drives_with_existing_records(str(f)) == (set(), False, False)
+
+        f.write_text(_json.dumps({'pdfs': [None]}), encoding='utf-8')
+        assert drive_inventory.drives_with_existing_records(str(f)) == (set(), False, False)
+
+        # 檔案不存在＝第一次掃描，沒有東西會被弄丟，算「問得準」
+        assert drive_inventory.drives_with_existing_records(
+            str(tmp_path / 'nope.json')) == (set(), False, True)
+
+    def test_the_producer_refuses_to_publish_a_list_it_knows_is_broken(self, tmp_path,
+                                                                      monkeypatch, capsys):
+        """🔴 第四輪審查：原本只有讀取端在驗，產生端照樣覆寫。
+
+        實測（Codex）：把正式 43,925 筆的最後一筆 name 改成 None，`scan_and_save`
+        仍 saved=True、蓋掉舊清單，然後趨勢那端才印「清單不可用」——舊的已經沒了，
+        而排程拿到的仍是成功。
+        """
+        inv = tmp_path / 'pdf_inventory.json'
+        inv.write_text('{"last_scan": "2026-12-01T10:00:00", "pdfs": '
+                       '[{"name": "old.pdf", "folder_name": "110建字第0001號"}]}',
+                       encoding='utf-8')
+        monkeypatch.setattr(drive_inventory, 'PDF_INVENTORY_FILE', str(inv))
+        monkeypatch.setattr(drive_inventory, 'get_drive_service', lambda: object())
+        monkeypatch.setattr(drive_inventory, 'list_all_folders', lambda s, d: [])
+        monkeypatch.setattr(drive_inventory, 'list_all_pdfs_with_folder_info',
+                            lambda s, f, d: [{'name': 'ok.pdf', 'folder_name': '110建字第0001號'},
+                                             {'name': None, 'folder_name': '110建字第0002號'}])
+        pdfs, saved = drive_inventory.scan_and_save(drive_ids=['taipei'])
+        assert saved is False
+        assert 'old.pdf' in inv.read_text(encoding='utf-8'), '舊清單被一份不能用的蓋掉了'
+        assert '掃描結果不可用' in capsys.readouterr().out
+
+    def test_the_v2_gate_is_never_consulted(self, monkeypatch):
+        """這一步從頭到尾不問 v2 能不能用。問了就有機會被擋。"""
+        import geobingan_sync.v2_guard as guard
+
+        def _explode(*a, **k):
+            raise AssertionError('步驟 1.5 去問了 v2 閘門')
+
+        monkeypatch.setattr(guard, 'v2_unusable_reason', _explode)
+        monkeypatch.setattr(guard, 'refuse_if_v2_unusable', _explode)
+        monkeypatch.setattr(drive_inventory, 'scan_and_save', lambda *a, **k: ([1], True))
+        monkeypatch.setattr(weekly_snapshot, 'check_monthly_activity_trend', lambda **k: None)
+        assert refresh_pdf_inventory.main([]) == 0
+
+
+# ---------- 4. 趨勢檢查只有一個呼叫端 ----------
+
+def test_the_trend_has_exactly_one_caller():
+    """兩個呼叫端＝兩份進度，遲早有一份漏掉（CLAUDE.md「一題只寫一份進度」的同一個形狀）。
+
+    特別是 `weekly_snapshot.main()`：它前面有 v2 閘門，留在那裡就等於這項檢查
+    會隨 v2 消失。
+    """
+    hits = []
+    for dirpath, _dirs, files in os.walk(os.path.join(ROOT, 'geobingan_sync')):
+        for name in files:
+            if not name.endswith('.py'):
+                continue
+            path = os.path.join(dirpath, name)
+            for i, line in enumerate(open(path, encoding='utf-8'), 1):
+                if 'check_monthly_activity_trend(' not in line:
+                    continue                       # 只數呼叫，不數匯入與說明
+                if line.lstrip().startswith(('#', 'def ')):
+                    continue
+                hits.append(f'{os.path.relpath(path, ROOT)}:{i}')
+    assert len(hits) == 1, f'呼叫端不只一個：{hits}'
+    assert 'refresh_pdf_inventory' in hits[0], f'呼叫端應該是不受 v2 影響的那一步，實際是 {hits[0]}'
