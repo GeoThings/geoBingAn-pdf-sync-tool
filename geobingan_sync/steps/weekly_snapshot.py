@@ -23,7 +23,8 @@ from pathlib import Path
 SNAPSHOT_DIR = './state/weekly_snapshots'
 STATE_DIR = './state'
 DRIVE_CACHE_FILE = './state/uploaded_to_geobingan_7days.json'  # legacy fallback
-PDF_INVENTORY_FILE = './state/pdf_inventory.json'
+# 路徑向產生端要，不在這裡抄一份（#126：同一個值抄好幾份，之後各自漂走）。
+from geobingan_sync.drive_inventory import PDF_INVENTORY_FILE  # noqa: E402
 
 
 def _load_pdf_inventory() -> list:
@@ -31,13 +32,34 @@ def _load_pdf_inventory() -> list:
     if os.path.exists(PDF_INVENTORY_FILE):
         try:
             with open(PDF_INVENTORY_FILE, 'r', encoding='utf-8') as f:
-                return json.load(f).get('pdfs', [])
+                payload = json.load(f)
+            # 不可用就回空，不要把壞掉的內容餵進分月函式（它會直接炸掉），
+            # 也不要靜靜濾掉壞的那幾筆——那會變成「少算幾份」的假下滑。
+            # 亮燈是健檢「雲端硬碟清單」那一項的事，這裡只負責不製造假數字。
+            from geobingan_sync.drive_inventory import inventory_problem
+            problem = inventory_problem(payload)
+            if problem:
+                print(f"⚠️  PDF 清單不可用（{problem}）——這一輪不算月度趨勢")
+                return []
+            return payload['pdfs']
         except (json.JSONDecodeError, IOError):
             pass
+    # legacy 旁路同樣要驗（理由見 analyze_decline.load_pdfs）：壞掉的內容餵進
+    # 分月函式會炸，而缺欄位的內容會被每個月都算成 0 → 假的下滑。
     if os.path.exists(DRIVE_CACHE_FILE):
         try:
             with open(DRIVE_CACHE_FILE, 'r', encoding='utf-8') as f:
-                return json.load(f).get('cache', {}).get('pdfs', [])
+                legacy = json.load(f)
+            from geobingan_sync.drive_inventory import inventory_problem
+            # legacy 檔本身可能是 `[]`／`null`／`{"cache": [1]}`——驗證**之前**就 .get()
+            # 會丟 AttributeError（2026-12-14 第四輪外部審查，minor）。
+            cache = legacy.get('cache') if isinstance(legacy, dict) else None
+            cached = {'pdfs': cache.get('pdfs') if isinstance(cache, dict) else None}
+            problem = inventory_problem(cached)
+            if problem:
+                print(f"⚠️  legacy 快取不可用（{problem}）——這一輪不算月度趨勢")
+                return []
+            return cached['pdfs']
         except (json.JSONDecodeError, IOError):
             pass
     return []
@@ -212,6 +234,13 @@ def check_monthly_activity_trend(notify: bool = False):
 
     動機：2026-04 觀察到工地監測 PDF 數從 3 月 55 暴跌到 11，雖然個別小變化看不出來，
     但月度匯總一目瞭然。完工退場、法規變動、合規鬆動都可能造成此類訊號。
+
+    **呼叫端是 `steps/refresh_pdf_inventory`，不是這支的 `main()`**（2026-12-14）：
+    這裡量的是雲端硬碟裡有什麼，和 v2 無關；而 `main()` 前面那道
+    `refuse_if_v2_unusable('週報快照')` 是為了快照的 mapping／registry 而設的。
+    掛在閘門後面的代價：v2 一不可用，這項檢查就跟著消失，沒有人在看。
+    它讀的清單也必須是**這一輪剛掃過**的——拿凍結的清單算趨勢，算出來的
+    「下滑 100%」就是 12/07 那則假警報（理由見 `drive_inventory` 的模組說明）。
     """
     pdfs = _load_pdf_inventory()
     if not pdfs:
@@ -268,16 +297,35 @@ def check_monthly_activity_trend(notify: bool = False):
 
     print(f"\n⚠️  月度監測活動異常下滑\n{msg}")
 
-    if notify:
-        try:
-            from geobingan_sync.notify import send_notification
-            send_notification(
-                f'⚠️ {last_label} 監測報告下滑 {drop_pct:.0f}%',
-                msg,
-                use_clickup=True,
-            )
-        except Exception as e:
-            print(f"  通知發送失敗: {e}")
+    # 🔴 2026-12-14 兩輪審查都抓到：底下這段原本寫在 `if notify:` **外面**，
+    # 於是有兩種方式會把這個月的告警靜靜吞掉：
+    #   1. 乾跑（不帶 --notify）沒發通知，卻寫了 `last_alerted_month`；下一輪帶
+    #      `--notify` 時「同一個月只警告一次」就直接 return，通知呼叫 0 次。
+    #      而健檢給的修復指示正好是跑不帶 --notify 的那條命令——照著做就吞掉。
+    #   2. 帶了 --notify 但通道失敗（例外被吃掉）時，狀態照樣落地，不會重試。
+    # README 寫的是「不帶 --notify 的乾跑為唯讀，不會悄悄把問題標成『已看過』」，
+    # 而且 alert_state 早就是 **plan → send → commit**；這裡跟著同一條規矩走。
+    if not notify:
+        print("  （乾跑）唯讀：沒有發送，也不記「已告警」——帶 --notify 那輪仍會送")
+        return
+
+    delivered = False
+    try:
+        from geobingan_sync.notify import send_notification
+        results = dict(send_notification(
+            f'⚠️ {last_label} 監測報告下滑 {drop_pct:.0f}%',
+            msg,
+            use_clickup=True,
+        ))
+        # 送達與否看 **ClickUp**：macOS 通知在這台機器上本來就常失敗（osascript
+        # 回非零），拿它當依據會把「沒送出去」記成「已送出」。
+        delivered = bool(results.get('ClickUp'))
+    except Exception as e:
+        print(f"  通知發送失敗: {e}")
+
+    if not delivered:
+        print("  告警沒有送達，狀態不落地——下一輪會再產生同一則重試")
+        return
 
     state['last_alerted_month'] = last_label
     try:
@@ -314,9 +362,6 @@ def main():
     # 通知新建案
     if args.notify and diff and diff['new_permits']:
         notify_new_permits(diff)
-
-    # 月度活動趨勢檢查
-    check_monthly_activity_trend(notify=args.notify)
 
     # 回傳 diff 供週報使用
     # 回結束碼，不回資料：這是 CLI 入口，而 sys.exit() 拿到 dict 會把它

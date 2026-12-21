@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from geobingan_sync.steps import upload_pdfs
 from geobingan_sync.steps import weekly_snapshot
 from geobingan_sync import analyze_decline
+from geobingan_sync import drive_inventory
 
 PDFS = [
     {'id': 'p1', 'name': '建案A_1150301.pdf', 'folder_name': '110建字第0001號'},
@@ -22,15 +23,15 @@ PDFS = [
 
 
 def test_producer_to_consumers_chain(tmp_path, monkeypatch):
-    """upload_pdfs 寫 inventory → weekly_snapshot / analyze_decline 都讀得到。"""
+    """drive_inventory 寫 inventory → weekly_snapshot / analyze_decline 都讀得到。"""
     inv = tmp_path / 'pdf_inventory.json'
-    monkeypatch.setattr(upload_pdfs, 'PDF_INVENTORY_FILE', str(inv))
+    monkeypatch.setattr(drive_inventory, 'PDF_INVENTORY_FILE', str(inv))
     monkeypatch.setattr(weekly_snapshot, 'PDF_INVENTORY_FILE', str(inv))
     monkeypatch.setattr(weekly_snapshot, 'DRIVE_CACHE_FILE', str(tmp_path / 'none.json'))
     monkeypatch.setattr(analyze_decline, 'PDF_INVENTORY_FILE', Path(inv))
     monkeypatch.setattr(analyze_decline, 'DRIVE_CACHE_FILE', tmp_path / 'none.json')
 
-    upload_pdfs.save_pdf_inventory(PDFS)
+    drive_inventory.save_pdf_inventory(PDFS)
 
     data = json.loads(inv.read_text(encoding='utf-8'))
     assert data['last_scan']
@@ -92,15 +93,15 @@ def test_load_state_keeps_legacy_cache_until_inventory_exists(tmp_path, monkeypa
 
 
 def test_save_pdf_inventory_reports_failure(tmp_path, monkeypatch):
-    """inventory 寫入失敗必須回報 False（且不炸上傳流程）。"""
-    monkeypatch.setattr(upload_pdfs, 'PDF_INVENTORY_FILE', str(tmp_path / 'inv.json'))
-    assert upload_pdfs.save_pdf_inventory(PDFS) is True
+    """inventory 寫入失敗必須回報 False（且不炸整輪流程）。"""
+    monkeypatch.setattr(drive_inventory, 'PDF_INVENTORY_FILE', str(tmp_path / 'inv.json'))
+    assert drive_inventory.save_pdf_inventory(PDFS) is True
 
     def _boom(src, dst):
         raise OSError('disk full')
-    monkeypatch.setattr(upload_pdfs.os, 'replace', _boom)
-    monkeypatch.setattr(upload_pdfs, 'PDF_INVENTORY_FILE', str(tmp_path / 'inv2.json'))
-    assert upload_pdfs.save_pdf_inventory(PDFS) is False
+    monkeypatch.setattr(drive_inventory.os, 'replace', _boom)
+    monkeypatch.setattr(drive_inventory, 'PDF_INVENTORY_FILE', str(tmp_path / 'inv2.json'))
+    assert drive_inventory.save_pdf_inventory(PDFS) is False
 
 
 def test_both_sources_missing(tmp_path, monkeypatch):

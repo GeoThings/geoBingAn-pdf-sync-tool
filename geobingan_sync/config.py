@@ -10,13 +10,26 @@
 """
 
 import os
+import sys
 from pathlib import Path
 from dotenv import load_dotenv
 
 # 載入 .env 檔案
-from geobingan_sync import REPO_ROOT
+from geobingan_sync import REPO_ROOT, numeric_setting, bool_setting
 env_path = REPO_ROOT / '.env'
-load_dotenv(env_path)
+# 🔴 2026-12-21 第六輪外部審查：這一行也會丟**非 ImportError** 的例外，而且它比
+# 下面七個數值設定更早執行——`.env` 裡混進任何一個非 UTF-8 位元組會丟
+# `UnicodeDecodeError`（是 `ValueError` 的子類），mode 被改掉讓執行者讀不到會丟
+# `PermissionError`。兩者都接不住於 `except ImportError`，所以後果跟這支 PR 剛修掉
+# 的那條一模一樣：步驟 1.5 的掃描死掉，連 email 告警通道也一起死。
+# 取捨跟 `numeric_setting` 同一套：讀不到 `.env` 就只用現有環境變數繼續，並出聲。
+# v2 那幾步本來就會因為 token 為空而 fail-closed；掃描用的是服務帳號路徑與硬碟 ID
+# 的 fallback，照樣跑得完——**清單不會因為 `.env` 壞掉而停更**。
+try:
+    load_dotenv(env_path)
+except Exception as e:                                              # noqa: BLE001
+    print(f"⚠️  讀不到 .env（{type(e).__name__}: {e}），改用現有環境變數",
+          file=sys.stderr)
 
 # JWT Token（會自動刷新）
 JWT_TOKEN = os.environ.get('JWT_TOKEN', '')
@@ -52,24 +65,25 @@ ALERT_MENTION_USER_ID = os.environ.get('ALERT_MENTION_USER_ID', '')
 ALERT_EMAIL_TO = os.environ.get('ALERT_EMAIL_TO', '')
 ALERT_EMAIL_FROM = os.environ.get('ALERT_EMAIL_FROM', '')
 ALERT_SMTP_HOST = os.environ.get('ALERT_SMTP_HOST', 'smtp.gmail.com')
-ALERT_SMTP_PORT = int(os.environ.get('ALERT_SMTP_PORT', '465'))
+ALERT_SMTP_PORT = numeric_setting('ALERT_SMTP_PORT', '465', int)
 ALERT_SMTP_PASSWORD = os.environ.get('ALERT_SMTP_PASSWORD', '')
 
 # 通知設定
 LINE_NOTIFY_TOKEN = os.environ.get('LINE_NOTIFY_TOKEN', '')
-ENABLE_MACOS_NOTIFY = os.environ.get('ENABLE_MACOS_NOTIFY', 'true').lower() == 'true'
+ENABLE_MACOS_NOTIFY = bool_setting('ENABLE_MACOS_NOTIFY', True)
 
 # 同步設定
-DAYS_AGO = int(os.environ.get('DAYS_AGO', '7'))
-MAX_UPLOADS = int(os.environ.get('MAX_UPLOADS', '0'))
-DELAY_BETWEEN_UPLOADS = float(os.environ.get('DELAY_BETWEEN_UPLOADS', '2'))
+DAYS_AGO = numeric_setting('DAYS_AGO', '7', int)
+MAX_UPLOADS = numeric_setting('MAX_UPLOADS', '0', int,
+                             blank_warning='0 代表不限上傳筆數，不是「不上傳」；真的要取消上限請明寫 MAX_UPLOADS=0')
+DELAY_BETWEEN_UPLOADS = numeric_setting('DELAY_BETWEEN_UPLOADS', '2', float)
 
 # 解析預算守門（後端解析成本受 OpenAI 專案花費上限硬性節制；9/14 一次傳 178 份即打爆）
-COST_PER_REPORT_USD = float(os.environ.get('COST_PER_REPORT_USD', '0.3'))   # 單筆解析估算成本
+COST_PER_REPORT_USD = numeric_setting('COST_PER_REPORT_USD', '0.3', float)   # 單筆解析估算成本
 # 後端解析的真實限制＝每日上限（2026-09-16 確認 US$20，約 66 份）。上傳與手動
 # retry-parse 吃同一份日額度，兩者都要計入。
-DAILY_BUDGET_USD = float(os.environ.get('DAILY_BUDGET_USD', '20'))
-BUDGET_CONFIRM_USD = float(os.environ.get('BUDGET_CONFIRM_USD', '15'))      # 單次上傳估算超過此值需 --yes
+DAILY_BUDGET_USD = numeric_setting('DAILY_BUDGET_USD', '20', float)
+BUDGET_CONFIRM_USD = numeric_setting('BUDGET_CONFIRM_USD', '15', float)      # 單次上傳估算超過此值需 --yes
 
 
 def update_jwt_token(new_token: str, new_refresh_token: str = None):
