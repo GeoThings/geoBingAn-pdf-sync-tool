@@ -631,3 +631,120 @@ def test_the_trend_has_exactly_one_caller():
                 hits.append(f'{os.path.relpath(path, ROOT)}:{i}')
     assert len(hits) == 1, f'呼叫端不只一個：{hits}'
     assert 'refresh_pdf_inventory' in hits[0], f'呼叫端應該是不受 v2 影響的那一步，實際是 {hits[0]}'
+
+
+# ---------- 5. 已經退場的 v2 設定不可以打死清單掃描 ----------
+
+#: 在**全新 process** 裡把步驟 1.5 跑完一次。
+#:
+#: 一定要新 process：這條缺陷發生在 `geobingan_sync.config` **第一次匯入**的那
+#: 一瞬間。同一個 process 裡 config 早就匯入成功了，之後再怎麼 monkeypatch 都
+#: 複製不出來——這也正是 `test_the_v2_gate_is_never_consulted` 抓不到它的原因
+#: （那支把 `scan_and_save` 整個換掉，根本沒走到讀設定那一步）。
+_FRESH_RUN_DRIVER = r'''
+import json, os, sys
+sys.path.insert(0, sys.argv[1])
+
+from geobingan_sync import drive_inventory
+from geobingan_sync.steps import refresh_pdf_inventory
+from geobingan_sync.steps import weekly_snapshot
+
+# 不碰網路、不碰正式 state、不碰任何對外通道：Drive 服務、兩支列舉、趨勢檢查
+# 全部換成合成值，清單也寫到 argv[2] 給的暫存路徑。
+drive_inventory.PDF_INVENTORY_FILE = sys.argv[2]
+drive_inventory.get_drive_service = lambda: object()
+drive_inventory.list_all_folders = lambda service, did: [{'id': 'f1', 'name': 'A-123'}]
+drive_inventory.list_all_pdfs_with_folder_info = lambda service, folders, did: [
+    {'id': 'p1', 'name': 'x.pdf', 'folder_name': 'A-123',
+     'modifiedTime': '2026-12-01T00:00:00.000Z'}]
+trend_calls = []
+weekly_snapshot.check_monthly_activity_trend = lambda **k: trend_calls.append(k)
+
+rc = refresh_pdf_inventory.main([])
+print('RESULT ' + json.dumps({'rc': rc,
+                              'saved': os.path.exists(sys.argv[2]),
+                              'trend': len(trend_calls)}))
+'''
+
+
+def _run_step_one_point_five(tmp_path, env_overrides):
+    """用給定的環境變數跑一次步驟 1.5，回 `(結果 dict, stdout, stderr)`。"""
+    import json as _json
+    import subprocess
+
+    driver = tmp_path / 'driver.py'
+    driver.write_text(_FRESH_RUN_DRIVER, encoding='utf-8')
+    inventory = tmp_path / 'inv.json'
+
+    env = dict(os.environ)
+    env.pop('PYTHONPATH', None)
+    env.update(env_overrides)
+    # 注意：子行程還是會載入正式 `.env`。`load_dotenv` 預設 `override=False`，
+    # 也就是「已經在 os.environ 裡的 key 一律跳過」，而空字串也算在裡面——
+    # 所以這裡塞的壞值不會被 `.env` 的正式值蓋掉，注入是真的有生效。
+    # （`test_the_control_a_valid_value_also_passes` 就是用來證明這件事的對照組。）
+
+    proc = subprocess.run([sys.executable, str(driver), ROOT, str(inventory)],
+                          capture_output=True, text=True, env=env, timeout=120)
+    result = None
+    for line in proc.stdout.splitlines():
+        if line.startswith('RESULT '):
+            result = _json.loads(line[len('RESULT '):])
+    return result, proc.stdout, proc.stderr
+
+
+class TestARetiredV2SettingCannotKillTheScan:
+    """🔴 2026-12-21 外部審查（Codex 第五輪）：v2 的設定還是能擋死清單掃描。
+
+    `config.py` 原本寫 `float(os.environ.get('DAILY_BUDGET_USD', '20'))`，而
+    `os.environ.get` 只有在變數**不存在**時才給預設值。v2 關站後把 `.env` 裡那行
+    留成 `DAILY_BUDGET_USD=`（最自然的動作）拿到的是 `''`，`float('')` 當場
+    `ValueError`——而匯入 config 的人只接 `ImportError`（`drive_inventory` 三處、
+    `notify` 一處），於是這個**純屬 v2** 的設定會打死步驟 1.5 的掃描與整條 email
+    告警通道。清單又開始停更，正是這支 PR 要根治的那個故障，從另一個洞進來。
+    """
+
+    @pytest.mark.parametrize('bad', ['', '   ', 'abc', '20 USD'])
+    def test_a_blank_or_broken_v2_budget_does_not_stop_the_scan(self, tmp_path, bad):
+        result, out, err = _run_step_one_point_five(
+            tmp_path, {'DAILY_BUDGET_USD': bad})
+        assert result is not None, f'步驟 1.5 根本沒跑完\nstdout:\n{out}\nstderr:\n{err}'
+        assert result['rc'] == 0, f'掃描被 v2 設定擋掉了（{bad!r}）\n{out}\n{err}'
+        assert result['saved'] is True, '清單沒寫出來'
+        assert result['trend'] == 1, '月度趨勢沒跑到'
+
+    def test_the_control_a_valid_value_also_passes(self, tmp_path):
+        """對照組：harness 本身是會過的，上面四個不是被 harness 弄壞的。"""
+        result, out, err = _run_step_one_point_five(tmp_path, {'DAILY_BUDGET_USD': '20'})
+        assert result == {'rc': 0, 'saved': True, 'trend': 1}, f'{result}\n{out}\n{err}'
+
+    def test_a_broken_value_says_so_instead_of_failing_silently(self, tmp_path):
+        """用預設值頂替是刻意的取捨，但不可以無聲——錯的門檻值要看得見。"""
+        _result, _out, err = _run_step_one_point_five(
+            tmp_path, {'DAILY_BUDGET_USD': 'abc'})
+        assert 'DAILY_BUDGET_USD' in err, f'沒有任何警告：{err!r}'
+
+    @pytest.mark.parametrize('blank', ['', '   '])
+    def test_blanking_a_retired_setting_is_quiet(self, tmp_path, blank):
+        """v2 關站後把六個設定清空是**正常操作**，不是設定錯誤。
+
+        所以空值走的是「沒設定」那條路、不是「值壞了」那條：清空之後不該每一輪
+        都噴一次警告，否則六個設定＝每輪六行雜訊，真正的警告會被淹掉。
+        （這一條就是 `numeric_setting` 裡 `raw.strip()` 那半在守的——把它改成
+        `raw == ''` 的話，`'   '` 會掉進錯誤分支、印出一則不該有的警告。）
+        """
+        result, out, err = _run_step_one_point_five(
+            tmp_path, {'DAILY_BUDGET_USD': blank})
+        assert result == {'rc': 0, 'saved': True, 'trend': 1}, f'{result}\n{out}\n{err}'
+        assert 'DAILY_BUDGET_USD' not in err, f'清空設定不該告警：{err!r}'
+
+    def test_the_rule_lives_in_one_place(self):
+        """數值設定只有一份解析規則。兩份＝遲早有一份又寫回 `int(os.environ...)`。"""
+        src = python_code_only(os.path.join(ROOT, 'geobingan_sync', 'config.py'))
+        for bad in ("int ( os . environ . get", "float ( os . environ . get"):
+            assert bad not in src.replace('\n', ' '), f'又直接解析了：{bad}'
+        assert 'numeric_setting' in src
+        notify_src = python_code_only(
+            os.path.join(ROOT, 'geobingan_sync', 'notify.py'))
+        assert 'numeric_setting' in notify_src, \
+            'notify 的 fallback 自己抄了一份解析規則'

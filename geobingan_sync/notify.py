@@ -37,7 +37,9 @@ except ImportError:
     ALERT_EMAIL_TO = os.environ.get('ALERT_EMAIL_TO', '')
     ALERT_EMAIL_FROM = os.environ.get('ALERT_EMAIL_FROM', '')
     ALERT_SMTP_HOST = os.environ.get('ALERT_SMTP_HOST', 'smtp.gmail.com')
-    ALERT_SMTP_PORT = int(os.environ.get('ALERT_SMTP_PORT', '465'))
+    # 空字串不是答案——規則跟 config 共用同一支（見 geobingan_sync.numeric_setting）。
+    from geobingan_sync import numeric_setting
+    ALERT_SMTP_PORT = numeric_setting('ALERT_SMTP_PORT', '465', int)
     ALERT_SMTP_PASSWORD = os.environ.get('ALERT_SMTP_PASSWORD', '')
 
 
