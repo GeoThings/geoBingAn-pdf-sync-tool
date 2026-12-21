@@ -29,16 +29,18 @@ try:
                                        ALERT_EMAIL_TO, ALERT_EMAIL_FROM, ALERT_SMTP_HOST,
                                        ALERT_SMTP_PORT, ALERT_SMTP_PASSWORD)
 except ImportError:
+    # 空字串不是答案——規則跟 config 共用同一支（見 geobingan_sync 的
+    # numeric_setting / bool_setting）。這兩支只靠標準庫，所以 config 因為缺
+    # dotenv 而 ImportError 的時候，它們照樣匯得進來。
+    from geobingan_sync import numeric_setting, bool_setting
     LINE_NOTIFY_TOKEN = os.environ.get('LINE_NOTIFY_TOKEN', '')
-    ENABLE_MACOS_NOTIFY = os.environ.get('ENABLE_MACOS_NOTIFY', 'true').lower() == 'true'
+    ENABLE_MACOS_NOTIFY = bool_setting('ENABLE_MACOS_NOTIFY', True)
     CLICKUP_TOKEN = os.environ.get('CLICKUP_TOKEN', '')
     HEALTHCHECK_CLICKUP_TASK_ID = os.environ.get('HEALTHCHECK_CLICKUP_TASK_ID', '')
     ALERT_MENTION_USER_ID = os.environ.get('ALERT_MENTION_USER_ID', '')
     ALERT_EMAIL_TO = os.environ.get('ALERT_EMAIL_TO', '')
     ALERT_EMAIL_FROM = os.environ.get('ALERT_EMAIL_FROM', '')
     ALERT_SMTP_HOST = os.environ.get('ALERT_SMTP_HOST', 'smtp.gmail.com')
-    # 空字串不是答案——規則跟 config 共用同一支（見 geobingan_sync.numeric_setting）。
-    from geobingan_sync import numeric_setting
     ALERT_SMTP_PORT = numeric_setting('ALERT_SMTP_PORT', '465', int)
     ALERT_SMTP_PASSWORD = os.environ.get('ALERT_SMTP_PASSWORD', '')
 

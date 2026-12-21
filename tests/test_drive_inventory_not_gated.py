@@ -663,17 +663,36 @@ weekly_snapshot.check_monthly_activity_trend = lambda **k: trend_calls.append(k)
 rc = refresh_pdf_inventory.main([])
 print('RESULT ' + json.dumps({'rc': rc,
                               'saved': os.path.exists(sys.argv[2]),
-                              'trend': len(trend_calls)}))
+                              'trend': len(trend_calls),
+                              # 🔴 第六輪審查：沒有這一項的話，日後只要有人讓掃描
+                              # 路徑不再碰 config（例如把 drive id 快取起來），下面
+                              # 整組行為測試會繼續全綠，而實際上什麼都沒在測。
+                              'config_imported': 'geobingan_sync.config' in sys.modules}))
+'''
+
+#: 只匯入告警模組、什麼都不送。`config` 匯不進來時 `notify` 的 fallback 分支只接
+#: `ImportError`，接不住 `ValueError`——所以「設定壞掉」會連通知你的那條路一起斷。
+_NOTIFY_IMPORT_DRIVER = r'''
+import json, sys
+sys.path.insert(0, sys.argv[1])
+try:
+    from geobingan_sync import notify
+    print('RESULT ' + json.dumps({'imported': True,
+                                  'smtp_port': notify.ALERT_SMTP_PORT,
+                                  'macos_notify': notify.ENABLE_MACOS_NOTIFY}))
+except BaseException as e:
+    print('RESULT ' + json.dumps({'imported': False,
+                                  'error': type(e).__name__ + ': ' + str(e)}))
 '''
 
 
-def _run_step_one_point_five(tmp_path, env_overrides):
-    """用給定的環境變數跑一次步驟 1.5，回 `(結果 dict, stdout, stderr)`。"""
+def _run_fresh(tmp_path, env_overrides, source=None, extra_argv=()):
+    """在全新 process 裡跑一支驅動腳本，回 `(結果 dict, stdout, stderr)`。"""
     import json as _json
     import subprocess
 
     driver = tmp_path / 'driver.py'
-    driver.write_text(_FRESH_RUN_DRIVER, encoding='utf-8')
+    driver.write_text(source or _FRESH_RUN_DRIVER, encoding='utf-8')
     inventory = tmp_path / 'inv.json'
 
     env = dict(os.environ)
@@ -684,13 +703,25 @@ def _run_step_one_point_five(tmp_path, env_overrides):
     # 所以這裡塞的壞值不會被 `.env` 的正式值蓋掉，注入是真的有生效。
     # （`test_the_control_a_valid_value_also_passes` 就是用來證明這件事的對照組。）
 
-    proc = subprocess.run([sys.executable, str(driver), ROOT, str(inventory)],
-                          capture_output=True, text=True, env=env, timeout=120)
+    argv = [sys.executable, str(driver), ROOT, str(inventory), *extra_argv]
+    proc = subprocess.run(argv, capture_output=True, text=True, env=env, timeout=120)
     result = None
     for line in proc.stdout.splitlines():
         if line.startswith('RESULT '):
             result = _json.loads(line[len('RESULT '):])
     return result, proc.stdout, proc.stderr
+
+
+def _run_step_one_point_five(tmp_path, env_overrides):
+    """用給定的環境變數跑一次步驟 1.5。"""
+    return _run_fresh(tmp_path, env_overrides)
+
+
+#: config 模組層七個數值設定的名字與正式用途。**行為測試要逐個跑**，不是只跑一個
+#: 再靠原始碼字串斷言守其他六個（第六輪審查實測：換個拼法就能把缺陷裝回去而全套仍全綠）。
+_NUMERIC_SETTINGS = ['DAYS_AGO', 'MAX_UPLOADS', 'DELAY_BETWEEN_UPLOADS',
+                     'COST_PER_REPORT_USD', 'DAILY_BUDGET_USD', 'BUDGET_CONFIRM_USD',
+                     'ALERT_SMTP_PORT']
 
 
 class TestARetiredV2SettingCannotKillTheScan:
@@ -712,11 +743,13 @@ class TestARetiredV2SettingCannotKillTheScan:
         assert result['rc'] == 0, f'掃描被 v2 設定擋掉了（{bad!r}）\n{out}\n{err}'
         assert result['saved'] is True, '清單沒寫出來'
         assert result['trend'] == 1, '月度趨勢沒跑到'
+        assert result['config_imported'] is True, \
+            '這一輪根本沒匯入 config——那這支測試什麼都沒在測'
 
     def test_the_control_a_valid_value_also_passes(self, tmp_path):
         """對照組：harness 本身是會過的，上面四個不是被 harness 弄壞的。"""
         result, out, err = _run_step_one_point_five(tmp_path, {'DAILY_BUDGET_USD': '20'})
-        assert result == {'rc': 0, 'saved': True, 'trend': 1}, f'{result}\n{out}\n{err}'
+        assert result == {'rc': 0, 'saved': True, 'trend': 1, 'config_imported': True}, f'{result}\n{out}\n{err}'
 
     def test_a_broken_value_says_so_instead_of_failing_silently(self, tmp_path):
         """用預設值頂替是刻意的取捨，但不可以無聲——錯的門檻值要看得見。"""
@@ -735,16 +768,164 @@ class TestARetiredV2SettingCannotKillTheScan:
         """
         result, out, err = _run_step_one_point_five(
             tmp_path, {'DAILY_BUDGET_USD': blank})
-        assert result == {'rc': 0, 'saved': True, 'trend': 1}, f'{result}\n{out}\n{err}'
+        assert result == {'rc': 0, 'saved': True, 'trend': 1, 'config_imported': True}, f'{result}\n{out}\n{err}'
         assert 'DAILY_BUDGET_USD' not in err, f'清空設定不該告警：{err!r}'
 
+    @pytest.mark.parametrize('setting', _NUMERIC_SETTINGS)
+    def test_every_numeric_setting_can_be_blanked(self, tmp_path, setting):
+        """**七個設定逐個都要有自己的行為回歸**，不是只測一個再靠字串斷言守其他六個。
+
+        🔴 第六輪外部審查實測出來的洞：原本只有 `DAILY_BUDGET_USD` 有行為測試，
+        其餘六個只靠 `test_the_rule_lives_in_one_place` 的字面比對守——而把任何一個
+        改成 `int(os.getenv(...))` 就能把缺陷整條裝回去，同時全套 1467 支仍然全綠。
+        一個 case 約 0.05 秒，七個一起跑的成本可以忽略，沒有理由不逐個釘。
+        """
+        result, out, err = _run_step_one_point_five(tmp_path, {setting: ''})
+        assert result is not None, f'步驟 1.5 沒跑完\nstdout:\n{out}\nstderr:\n{err}'
+        assert result['rc'] == 0, f'清空 {setting} 擋掉了掃描\n{out}\n{err}'
+        assert result['saved'] is True, f'清空 {setting} 之後清單沒寫出來'
+        assert result['config_imported'] is True, '這一輪根本沒匯入 config'
+
+    def test_no_numeric_setting_is_parsed_inline(self):
+        """`config.py` 模組層不准有「直接把環境變數丟進 `int`/`float` 」的寫法。
+
+        🔴 這支原本是字面比對（`"int ( os . environ . get"`），第六輪審查**實測**它
+        擋不住 `int(os.getenv(...))`、`float(os.environ['X'])`、以及
+        `raw = os.environ.get(...)` 之後再 `int(raw)` 的兩段式——換個拼法就能把缺陷
+        裝回去而全套全綠。改用 AST：看的是「這個 cast 的引數是不是在讀環境變數」，
+        不是「原始碼長得像不像那一串字」。
+        """
+        import ast
+        casts = {'int', 'float', 'Decimal'}
+
+        def reads_env(node):
+            """這個運算式會不會去讀環境變數（os.environ / os.getenv，含兩段式）。"""
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Attribute) and sub.attr == 'environ':
+                    return True
+                if isinstance(sub, ast.Name) and sub.id == 'environ':
+                    return True
+                if isinstance(sub, ast.Attribute) and sub.attr == 'getenv':
+                    return True
+                if isinstance(sub, ast.Name) and sub.id == 'getenv':
+                    return True
+            return False
+
+        for rel in ('config.py', 'notify.py'):
+            path = os.path.join(ROOT, 'geobingan_sync', rel)
+            tree = ast.parse(open(path, encoding='utf-8').read())
+            # 先記下模組裡每個「從環境變數拿來的」區域名字，才抓得到兩段式。
+            env_names = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Assign) and reads_env(node.value):
+                    for tgt in node.targets:
+                        if isinstance(tgt, ast.Name):
+                            env_names.add(tgt.id)
+            for node in ast.walk(tree):
+                if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
+                    continue
+                if node.func.id not in casts or not node.args:
+                    continue
+                arg = node.args[0]
+                tainted = reads_env(arg) or (
+                    isinstance(arg, ast.Name) and arg.id in env_names)
+                assert not tainted, (
+                    f'{rel}:{node.lineno} 又直接解析環境變數了'
+                    f'（{node.func.id}(...)）——空字串會讓匯入當場炸掉，'
+                    f'請改走 geobingan_sync.numeric_setting')
+
     def test_the_rule_lives_in_one_place(self):
-        """數值設定只有一份解析規則。兩份＝遲早有一份又寫回 `int(os.environ...)`。"""
-        src = python_code_only(os.path.join(ROOT, 'geobingan_sync', 'config.py'))
-        for bad in ("int ( os . environ . get", "float ( os . environ . get"):
-            assert bad not in src.replace('\n', ' '), f'又直接解析了：{bad}'
-        assert 'numeric_setting' in src
-        notify_src = python_code_only(
-            os.path.join(ROOT, 'geobingan_sync', 'notify.py'))
-        assert 'numeric_setting' in notify_src, \
-            'notify 的 fallback 自己抄了一份解析規則'
+        """數值與布林的解析規則各只有一份，而且兩個模組共用同一支。"""
+        for rel in ('config.py', 'notify.py'):
+            src = python_code_only(os.path.join(ROOT, 'geobingan_sync', rel))
+            assert 'numeric_setting' in src, f'{rel} 沒在用共用的數值規則'
+            assert 'bool_setting' in src, f'{rel} 自己抄了一份布林判定'
+        # 兩處原本各抄一份的布林寫法不准再出現。
+        for rel in ('config.py', 'notify.py'):
+            src = python_code_only(os.path.join(ROOT, 'geobingan_sync', rel))
+            assert ". lower ( ) == 'true'" not in src.replace('\n', ' '), \
+                f'{rel} 又自己判一次 true'
+
+    def test_a_blank_boolean_is_not_a_false(self, tmp_path):
+        """🔴 第六輪：`ENABLE_MACOS_NOTIFY=` → `''.lower() == 'true'` → **False**。
+
+        而「沒設定」是 True。清空一行就無聲關掉一條通知通道——跟數值那條同一個
+        毛病，只是數值收斂了、布林沒有。
+        """
+        result, out, err = _run_fresh(tmp_path, {'ENABLE_MACOS_NOTIFY': ''},
+                                      source=_NOTIFY_IMPORT_DRIVER)
+        assert result is not None, f'{out}\n{err}'
+        assert result['imported'] is True, f"告警模組匯不進來：{result.get('error')}"
+        assert result['macos_notify'] is True, '清空設定把通知通道無聲關掉了'
+        # 明寫 false 還是要關得掉——不可以為了修空值把人家的設定也吃掉。
+        off, _o, _e = _run_fresh(tmp_path, {'ENABLE_MACOS_NOTIFY': 'false'},
+                                 source=_NOTIFY_IMPORT_DRIVER)
+        assert off['macos_notify'] is False, '明寫 false 卻關不掉'
+
+    @pytest.mark.parametrize('bad', ['', 'not-a-port'])
+    def test_the_alert_channel_survives_a_broken_setting(self, tmp_path, bad):
+        """掃描活下來只是一半；**告警通道活下來才是更糟的那一半**。
+
+        🔴 第六輪審查指出：原本的測試全程跑 `refresh_pdf_inventory.main([])`，
+        從頭到尾沒碰 `geobingan_sync.notify`——而 commit 自己說「連通知你的那條路
+        都是斷的」才是嚴重的地方。那句話當時沒有任何測試釘住。
+        `notify` 的 fallback 只接 `ImportError`，接不住 config 丟的 `ValueError`。
+        """
+        result, out, err = _run_fresh(tmp_path, {'ALERT_SMTP_PORT': bad},
+                                      source=_NOTIFY_IMPORT_DRIVER)
+        assert result is not None, f'{out}\n{err}'
+        assert result['imported'] is True, \
+            f"ALERT_SMTP_PORT={bad!r} 打死了告警通道：{result.get('error')}"
+        assert result['smtp_port'] == 465
+
+    def test_blanking_the_upload_cap_is_not_silent(self, tmp_path):
+        """🔴 第六輪：`MAX_UPLOADS` 是七個裡唯一「預設值＝最寬鬆」的那一個。
+
+        0 在 `upload_pdfs` 的語意是**不限上傳筆數**（正式 `.env` 是 25）。這支
+        PR 之前，清空它會讓 config 匯入當場炸掉＝不上傳（以當機的方式 fail-closed）；
+        改成頂替預設值之後變成無聲取消上限（fail-open），方向正好相反。
+        所以「清空退場設定要安靜」這條規則對它要有例外：清空必須出聲。
+        """
+        _r, _out, err = _run_step_one_point_five(tmp_path, {'MAX_UPLOADS': ''})
+        assert 'MAX_UPLOADS' in err, f'取消上限是無聲的：{err!r}'
+        # 其他六個清空仍然必須安靜（別為了這一個把雜訊開回來）。
+        for quiet in ('DAILY_BUDGET_USD', 'DAYS_AGO'):
+            _r2, _o2, err2 = _run_step_one_point_five(tmp_path, {quiet: ''})
+            assert quiet not in err2, f'{quiet} 清空不該告警：{err2!r}'
+
+    def test_a_broken_dotenv_does_not_stop_the_scan(self, tmp_path):
+        """🔴 第六輪：`load_dotenv()` 也會丟非 ImportError，而且比七個設定更早執行。
+
+        `.env` 混進非 UTF-8 位元組 → `UnicodeDecodeError`（`ValueError` 的子類）。
+        接不住的話後果跟剛修掉的那條一模一樣：掃描死掉、告警通道一起死。
+
+        做法：把 package **複製**（不是 symlink）到一個假的 repo 根目錄，只有 `.env`
+        是我們自己放的壞檔，正式那份完全不碰。一定要複製——`REPO_ROOT` 是
+        `Path(__file__).resolve()` 算的，而 `resolve()` 會解開 symlink，連過去的話
+        根目錄會指回真的 worktree，壞掉的 `.env` 根本沒被讀到（第一版就是這樣，
+        測試誤報成「已經擋住了」）。
+        """
+        import shutil
+
+        fake_root = tmp_path / 'fake_repo'
+        fake_root.mkdir()
+        shutil.copytree(os.path.join(ROOT, 'geobingan_sync'),
+                        fake_root / 'geobingan_sync',
+                        ignore=shutil.ignore_patterns('__pycache__'))
+        driver = _NOTIFY_IMPORT_DRIVER.replace(
+            'sys.path.insert(0, sys.argv[1])',
+            f'sys.path.insert(0, {str(fake_root)!r})')
+
+        # 對照組：假根目錄放一份好的 .env，應該安靜地匯入成功。
+        (fake_root / '.env').write_text('ALERT_EMAIL_TO=a@b.c\n', encoding='utf-8')
+        ok, out, err = _run_fresh(tmp_path, {}, source=driver)
+        assert ok is not None and ok['imported'] is True, f'{out}\n{err}'
+        assert '.env' not in err, f'好的 .env 不該出聲：{err!r}'
+
+        # 壞掉的 .env：非 UTF-8 位元組。
+        (fake_root / '.env').write_bytes(b'ALERT_EMAIL_TO=a@b.c\nJWT=\xff\xfe\n')
+        broken, out2, err2 = _run_fresh(tmp_path, {}, source=driver)
+        assert broken is not None, f'{out2}\n{err2}'
+        assert broken['imported'] is True, \
+            f"壞掉的 .env 打死了告警通道：{broken.get('error')}"
+        assert '.env' in err2, f'讀不到 .env 應該要出聲：{err2!r}'

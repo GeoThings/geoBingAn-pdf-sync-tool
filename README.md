@@ -123,7 +123,11 @@ CLICKUP_TOKEN=your-clickup-token      # 從 ClickUp Settings > Apps 取得
 
 # 告警（Email 為 error 級的送達通道；ClickUp 降為紀錄；LINE Notify 已停服）
 ALERT_EMAIL_TO=you@example.com        # error 級告警寄到這裡（實測唯一會推播到手機）
-ALERT_SMTP_PASSWORD=                  # Google 應用程式密碼（個人帳號設定，勿提交）
+# Google 應用程式密碼（個人帳號設定，勿提交）
+# ⚠️ 註解要自己一行：dotenv 只有在 `#` 前面已經有值時才剝行尾註解，
+#    寫成 `ALERT_SMTP_PASSWORD=  # ...` 會把整串註解當成密碼，
+#    於是「沒設定」會被誤判成「設定了但寄不出去」，告警通道無聲死亡。
+ALERT_SMTP_PASSWORD=
 ALERT_SMTP_HOST=smtp.gmail.com        # 預設值，通常不用改
 HEALTHCHECK_CLICKUP_TASK_ID=xxxxxxxx  # 告警留言要貼的 task（紀錄用）
 ALERT_MENTION_USER_ID=48123565        # ClickUp @ 對象（⚠️ 對 token 擁有者本人無效）

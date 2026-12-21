@@ -267,3 +267,28 @@ def test_docs_never_call_an_alerting_exit_code_normal_for_drainstuck():
                                f'{sorted(normal)}，且同一子句沒說明它仍會告警 '
                                f'→ {clause.strip()[:56]}')
     assert not bad, 'drainstuck 結束碼敘述與 health_check 不一致：\n  ' + '\n  '.join(bad)
+
+
+def test_the_env_example_never_parses_a_comment_as_a_value():
+    """🔴 2026-12-21 第六輪外部審查（既有問題，不是那支 PR 改出來的）。
+
+    python-dotenv 只有在 `#` **前面已經有值**時才剝掉行尾註解。所以
+    `ALERT_SMTP_PASSWORD=                  # 16 碼應用程式密碼` 解析出來不是 `''`，
+    而是 `'# 16 碼應用程式密碼'`——照 `.env.example` 原樣複製的新環境會得到：
+
+      * `notify.py` 的 `sender = ALERT_EMAIL_FROM or ALERT_EMAIL_TO` 這條 fallback
+        失效（From 變成一串註解）；
+      * `if not (ALERT_EMAIL_TO and ALERT_SMTP_PASSWORD)` 被一個假密碼騙過去
+        → SMTP 登入失敗 → 例外被吞、回 False ＝ **告警通道無聲死亡**，
+        而且「沒設定」會被誤報成「設定了但寄不出去」。
+
+    空值要留空就得把註解移到自己一行。這支釘住的是：**沒有任何一個值以 `#` 開頭**。
+    """
+    from dotenv import dotenv_values
+
+    for rel in ('.env.example',):
+        values = dotenv_values(os.path.join(ROOT, rel))
+        bad = [k for k, v in values.items() if v and v.lstrip().startswith('#')]
+        assert not bad, (
+            f'{rel}：這些設定的「值」其實是行尾註解 {bad}——'
+            f'dotenv 只在 `#` 前面有值時才剝註解，空值請把註解移到自己一行')
