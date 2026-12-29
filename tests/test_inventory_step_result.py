@@ -886,3 +886,46 @@ class TestTheFifthReviewRoundFindings:
         d.mkdir()
         assert refresh_pdf_inventory.published_scan(str(d)) \
             is refresh_pdf_inventory.UNKNOWN_SCAN
+
+
+class TestTheTwoSidesAgree:
+    """產生端與健檢對「無法確認版本」必須做出一致的選擇。
+
+    這一條不是外部審查提的，是第五輪修正之後自己拿連假情境實跑測出來的：
+    產生端改成「問不出版本就沿用前一筆、標 `scan_known: false`、計數照樣累計」
+    之後，健檢那側還在拿那個佔位的 `null` 去比對版本，於是把**有效的計數整個
+    丟掉**——已經連 2 輪沒更新，健檢卻回 `ok`。
+    """
+
+    def test_a_counter_with_an_unknown_version_is_still_evidence(self, tmp_path):
+        base = tmp_path / 'state'
+        base.mkdir()
+        broken = tmp_path / 'inv.json'
+        broken.write_text('{"last_scan": ', encoding='utf-8')
+        for _ in range(2):                                   # 連假期間連失敗兩輪
+            began = refresh_pdf_inventory.begin_round(base=str(base),
+                                                      inventory_path=str(broken))
+            refresh_pdf_inventory.record_result(
+                False, reason='TimeoutError', base=str(base),
+                began_with=began['consecutive_failures'], inventory_path=str(broken))
+        rec = step_results.read_carryover(step_results.INVENTORY, base=str(base))
+        assert (rec['consecutive_failures'], rec['scan_known']) == (2, False)
+
+        # 清單恢復可讀（仍是同一版），同步也停住＝相對判準凍結。
+        level, msg = health_check.check_pdf_inventory_freshness(
+            inventory_path=_inv(tmp_path, SCAN),
+            sync_path=_sync(tmp_path, '2026-12-23T10:30:00'),
+            now=NOW, result_base=str(base))
+        assert level == 'warning', msg
+        assert '連續 2 輪' in msg
+
+    def test_a_known_version_that_moved_on_is_still_ignored(self, tmp_path):
+        """對照組：版本**確定**且不同時，仍然要把舊帳當成已經斷掉的連續。"""
+        base = tmp_path / 'state'
+        base.mkdir()
+        _result(base, consecutive_failures=3, scan='2026-12-14T10:00:00')
+        level, _ = health_check.check_pdf_inventory_freshness(
+            inventory_path=_inv(tmp_path, SCAN),
+            sync_path=_sync(tmp_path, '2026-12-23T10:30:00'),
+            now=NOW, result_base=str(base))
+        assert level == 'ok'
