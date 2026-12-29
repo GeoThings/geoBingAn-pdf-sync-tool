@@ -13,6 +13,7 @@
 """
 import json
 import os
+import pathlib
 import sys
 from datetime import datetime
 
@@ -43,6 +44,22 @@ def _no_real_inventory_file(monkeypatch, tmp_path_factory):
     from geobingan_sync import drive_inventory
     fake = tmp_path_factory.mktemp('noinv') / 'pdf_inventory.json'   # 刻意不建立
     monkeypatch.setattr(drive_inventory, 'PDF_INVENTORY_FILE', str(fake))
+
+
+def _publishing_scan(count, last_scan):
+    """會**真的寫出新版本清單**的 `scan_and_save` 替身。
+
+    🔴 2026-12-29 第三輪外部審查抓到：原本的成功替身只回傳 `True`、完全沒碰
+    清單檔，測試卻要求計數歸零——於是「`ok=True` 就無條件歸零」這條和講好的
+    定義不符的捷徑，反而被測試保護著。真正的 `save_pdf_inventory()` 每次成功
+    都會寫新的 `last_scan`，替身也該這樣。
+    """
+    def _scan(**kwargs):
+        from geobingan_sync import drive_inventory
+        pathlib.Path(drive_inventory.PDF_INVENTORY_FILE).write_text(
+            json.dumps({'last_scan': last_scan, 'pdfs': [{'id': 'x'}]}), encoding='utf-8')
+        return [{'id': 'x'}] * count, True
+    return _scan
 
 
 def _inv(tmp_path, last_scan, count=2):
@@ -111,7 +128,7 @@ class TestTheProducerCounts:
         assert step_results.read_carryover(step_results.INVENTORY)['consecutive_failures'] == 2
 
         monkeypatch.setattr('geobingan_sync.drive_inventory.scan_and_save',
-                            lambda **kwargs: ([{'id': 'x'}] * 44314, True))
+                            _publishing_scan(44314, '2026-12-29T10:15:00'))
         monkeypatch.setattr(
             'geobingan_sync.steps.weekly_snapshot.check_monthly_activity_trend',
             lambda notify=False: None)
@@ -122,6 +139,7 @@ class TestTheProducerCounts:
         assert got['consecutive_failures'] == 0
         assert got['count'] == 44314
         assert got['pending'] is False
+        assert got['inventory_scan'] == '2026-12-29T10:15:00'
 
     def test_a_long_traceback_does_not_leak_into_the_alert(self, monkeypatch):
         """原因字串會直接進告警與摘要，所以要收斂成一行、有上限。"""
@@ -427,7 +445,7 @@ class TestTheFirstReviewRoundFindings:
 
     def test_a_successful_round_clears_the_pending_record(self, monkeypatch):
         monkeypatch.setattr('geobingan_sync.drive_inventory.scan_and_save',
-                            lambda **kwargs: ([{'id': 'x'}], True))
+                            _publishing_scan(1, '2026-12-29T10:15:00'))
         monkeypatch.setattr(
             'geobingan_sync.steps.weekly_snapshot.check_monthly_activity_trend',
             lambda notify=False: None)
@@ -542,3 +560,103 @@ class TestTheSecondReviewRoundFindings:
             now=NOW, result_base=str(base))
         assert level == 'ok', msg
         assert '連續 5 輪' not in msg
+
+
+class TestTheThirdReviewRoundFindings:
+    """2026-12-29 第三輪外部審查（Codex，全新 session）抓到的 major／minor。"""
+
+    def test_an_unreadable_inventory_does_not_wash_away_the_streak(self, tmp_path):
+        """🔴 major 1：讀不到版本 ≠ 版本變了。
+
+        原本 `published_scan()` 把「檔案壞掉」壓成 `None`，而 `None` 和前一筆記的
+        版本不一樣 → 被當成「中間成功發布過」→ 連續次數歸零。這種讀檔故障若反覆
+        發生，絕對判準可以永遠到不了門檻，而清單從頭到尾沒有更新過。
+        """
+        base = tmp_path / 'state'
+        base.mkdir()
+        _result(base, scan=SCAN, consecutive_failures=2)
+        broken = tmp_path / 'broken.json'
+        broken.write_text('{"last_scan": ', encoding='utf-8')     # 半份 JSON
+
+        assert refresh_pdf_inventory.published_scan(str(broken)) \
+            is refresh_pdf_inventory.UNKNOWN_SCAN
+
+        began = refresh_pdf_inventory.begin_round(base=str(base),
+                                                 inventory_path=str(broken))
+        assert began['consecutive_failures'] == 2, '讀不到版本時不可以把連續次數洗掉'
+        assert began['inventory_scan'] == SCAN, '讀不到就沿用開頭那次讀到的版本'
+
+        refresh_pdf_inventory.record_result(False, reason='TimeoutError', base=str(base),
+                                           began_with=began['consecutive_failures'],
+                                           inventory_path=str(broken))
+        got = step_results.read_carryover(step_results.INVENTORY, base=str(base))
+        assert got['consecutive_failures'] == 3
+        assert got['inventory_scan'] == SCAN
+
+    def test_a_missing_inventory_is_a_known_absence_not_unknown(self, tmp_path):
+        """對照組：檔案不存在是「還沒有任何版本」，不是「讀不出來」。"""
+        assert refresh_pdf_inventory.published_scan(str(tmp_path / 'nope.json')) is None
+
+    def test_a_round_still_working_is_not_concluded_as_failed(self, tmp_path):
+        """🔴 major 2：排程還在掃，有人又手動跑一次 CLI。
+
+        原本「看到 pending 就當它失敗」，於是後者會把**還在工作中**的前者判成
+        失敗——已失敗 2 輪時直接寫成 3，健檢報出假的 error。現在紀錄帶著 PID，
+        要那個行程真的不在了才認定。
+        """
+        import subprocess
+        base = tmp_path / 'state'
+        base.mkdir()
+        inv = _published(tmp_path, SCAN)
+        alive = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+        try:
+            _result(base, scan=SCAN, consecutive_failures=2, pending=True, pid=alive.pid)
+            began = refresh_pdf_inventory.begin_round(base=str(base), inventory_path=inv)
+            assert began['consecutive_failures'] == 2, \
+                '那一輪還在跑，不可以當場判它失敗'
+        finally:
+            alive.kill()
+            alive.wait(timeout=30)
+
+        # 行程死掉之後，同樣一筆 pending 就該被認定成失敗。
+        _result(base, scan=SCAN, consecutive_failures=2, pending=True, pid=alive.pid)
+        after = refresh_pdf_inventory.begin_round(base=str(base), inventory_path=inv)
+        assert after['consecutive_failures'] == 3, '行程已經不在了，那一輪就是沒跑完'
+
+    def test_a_finish_without_began_with_does_not_count_twice(self, tmp_path):
+        """🔴 minor 3：備援路徑（沒傳 began_with）原本會把同一輪算兩次。"""
+        base = tmp_path / 'state'
+        base.mkdir()
+        inv = _published(tmp_path, SCAN)
+        _result(base, scan=SCAN, consecutive_failures=2)
+
+        refresh_pdf_inventory.begin_round(base=str(base), inventory_path=inv)
+        refresh_pdf_inventory.record_result(False, reason='TimeoutError', base=str(base),
+                                           inventory_path=inv)       # 刻意不傳 began_with
+        got = step_results.read_carryover(step_results.INVENTORY, base=str(base))
+        assert got['consecutive_failures'] == 3, '同一輪被算了兩次'
+
+    def test_claiming_success_without_a_new_version_does_not_reset(self, tmp_path):
+        """🔴 minor 4：`ok=True` 不可以無條件歸零。
+
+        定義講好的是「確認沒有發布新版本的輪次」。自稱成功卻沒有新版本時，
+        正確的動作是**維持原值**——不加（它說它成功了），也不歸零（沒有證據）。
+        """
+        base = tmp_path / 'state'
+        base.mkdir()
+        inv = _published(tmp_path, SCAN)
+        _result(base, scan=SCAN, consecutive_failures=2)
+
+        refresh_pdf_inventory.record_result(True, count=44314, base=str(base),
+                                           began_with=2, inventory_path=inv)
+        got = step_results.read_carryover(step_results.INVENTORY, base=str(base))
+        assert got['consecutive_failures'] == 2, '沒有新版本就不該歸零'
+
+        # 對照組：真的發布了新版本才歸零。
+        newer = tmp_path / 'newer'
+        newer.mkdir()
+        refresh_pdf_inventory.record_result(
+            True, count=44315, base=str(base), began_with=2,
+            inventory_path=_published(newer, '2026-12-29T10:15:00'))
+        got = step_results.read_carryover(step_results.INVENTORY, base=str(base))
+        assert got['consecutive_failures'] == 0

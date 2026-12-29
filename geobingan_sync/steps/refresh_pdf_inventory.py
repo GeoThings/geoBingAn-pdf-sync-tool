@@ -47,41 +47,92 @@ def _short_reason(text) -> str:
     return one_line
 
 
-def published_scan(path: str = None):
-    """清單目前的「版本」——就是它自己的 `last_scan` 字串，讀不到回 None。
+#: 「讀不到清單版本」要和「清單確實沒有版本」分開。壓成同一個 None 的話，
+#: 一次暫時性讀檔失敗就會被當成「版本變了＝中間成功發布過」而把連續次數洗掉
+#: （2026-12-29 第三輪外部審查實測重現：收尾連丟 3 次、下一輪開頭歸零，
+#: 這種讀檔故障若反覆發生，絕對判準可以永遠到不了門檻而清單從未更新）。
+UNKNOWN_SCAN = object()
 
-    用它當版本比對的依據，而不是比兩個檔案的寫入時間先後：牆鐘會因為校時、
-    時區、不同行程而互相矛盾，而 `last_scan` 是**產生端自己寫的同一個值**，
-    兩邊看到的是同一個事實。
+
+def published_scan(path: str = None):
+    """清單目前的「版本」——它自己的 `last_scan` 字串。
+
+    回傳三種值，**三種必須分得開**：
+      * 字串      ＝ 目前發布中的版本
+      * `None`    ＝ 清單檔不存在（還沒有任何版本）
+      * `UNKNOWN_SCAN` ＝ 讀得到檔但讀不出來（壞掉、權限、半寫入）
+
+    用版本比對而不是比兩個檔案的寫入時間先後：牆鐘會因校時、時區、不同行程而
+    互相矛盾，而 `last_scan` 是**產生端寫的同一個值**，兩邊看到的是同一個事實。
     """
     import json
+    import os
     from geobingan_sync import drive_inventory
+    target = path or drive_inventory.PDF_INVENTORY_FILE
+    if not os.path.exists(target):
+        return None
     try:
-        with open(path or drive_inventory.PDF_INVENTORY_FILE, encoding='utf-8') as f:
+        with open(target, encoding='utf-8') as f:
             return json.load(f).get('last_scan') or None
     except Exception:                                               # noqa: BLE001
-        return None
+        return UNKNOWN_SCAN
+
+
+def _round_is_over(prev: dict) -> bool:
+    """上一筆 `pending` 的那一輪，真的已經結束了嗎？
+
+    🔴 2026-12-29 第三輪外部審查：原本「看到 pending 就當它失敗」。可是排程那
+    一輪還在掃、有人又手動跑一次 CLI 的時候，後者會把**還在工作中**的前者判成
+    失敗——已失敗 2 輪時這會直接寫成 3，健檢報出假的 error。
+    「看到 pending」只有在**確定那個行程已經終止**時才能推出失敗，所以紀錄裡
+    帶著寫它的 PID，這裡去問一下它還在不在。
+
+    PID 不在紀錄裡（舊版寫的）就只能沿用舊行為——當它已經結束。重開機後 PID
+    被別的程式重用時會誤判成「還在跑」而少算一輪，那是安全的方向（寧可晚亮）。
+    """
+    import os
+    pid = prev.get('pid')
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return True
+    if pid == os.getpid():
+        return False                  # 就是自己這一輪，當然還沒結束
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True                   # 行程不在了＝那一輪沒跑完就死了
+    except PermissionError:
+        return False                  # 還在，只是不是我們能訊號的
+    except OSError:
+        return True
+    return False
 
 
 def begin_round(base: str = None, now=None, inventory_path: str = None) -> dict:
     """進掃描之前**先把這一輪記成進行中**（寫前先記），跑完再用結果覆寫。
 
-    🔴 2026-12-29 第一輪外部審查（Codex）抓到的：原本只在 `scan_and_save()`
-    回傳或拋例外之後才寫。可是看門狗（`lib/watchdog.sh`）是對整個行程樹發
-    SIGTERM、寬限後 SIGKILL——**掃描卡死被殺掉時，那兩條出口一條都不會走**，
-    計數就不會加。於是「連續 N 輪沒更新」這盞燈，對最該抓的那種卡死永遠不亮。
+    🔴 第一輪外部審查：原本只在 `scan_and_save()` 回傳或拋例外之後才寫。可是
+    看門狗（`lib/watchdog.sh`）是對整個行程樹發 SIGTERM、寬限後 SIGKILL——
+    **掃描卡死被殺掉時那兩條出口一條都不會走**，計數就不會加。於是「連續 N 輪
+    沒更新」這盞燈，對最該抓的那種卡死永遠不亮。
 
-    🔴 第二輪審查又抓到：進行中那一輪**不可以當場就算成失敗**。原本開頭就加一，
-    於是已經失敗 2 輪時，第三輪才剛開始掃描、健檢就報「連續 3 輪」——那輪隨後
-    成功也來不及，假告警已經寄出去了。現在開頭只記「進行中」（`pending`），
-    計數不動；**那一輪算不算失敗，由下一輪開頭回頭認定**（上一筆還掛著
-    `pending` ＝它沒跑完 ＝ 那輪沒更新清單）。代價是被殺掉的那一輪晚一輪才
-    計入，仍遠好過永遠不計。
+    🔴 第二輪外部審查：進行中那一輪**不可以當場就算成失敗**。原本開頭就加一，
+    於是已失敗 2 輪時，第三輪才剛開始掃描、健檢就報「連續 3 輪」——那輪隨後
+    成功也來不及，假告警已經寄出去了。現在開頭只記 `pending`、計數不動，那一輪
+    算不算失敗由下一輪開頭回頭認定。
+
+    🔴 第三輪外部審查：回頭認定之前要先確定上一輪**真的結束了**（見
+    `_round_is_over`），否則手動重跑會把還在掃描的那一輪判成失敗。
     """
+    import os
     prev = _previous(base)
     scan = published_scan(inventory_path)
     fails = _concluded_failures(prev, scan)
-    return _write(ok=False, pending=True, fails=fails, scan=scan, base=base, now=now,
+    # 讀不到版本時沿用前一筆記的，不可以寫成 None：下一輪會把 None 讀成
+    # 「沒有版本」而誤判成版本變動，連續次數就被洗掉了（同第三輪審查第 1 項，
+    # 這裡是同一個坑的另一半，是本檔新測試自己抓出來的）。
+    return _write(ok=False, pending=True, fails=fails, base=base, now=now,
+                  scan=prev.get('inventory_scan') if scan is UNKNOWN_SCAN else scan,
+                  pid=os.getpid(),
                   reason='這一輪還沒跑完（行程被終止或當掉就會停在這裡）')
 
 
@@ -94,28 +145,30 @@ def _previous(base: str = None) -> dict:
 def _concluded_failures(prev: dict, scan) -> int:
     """到目前為止，**已經有結論**的連續失敗輪數。
 
-    規則只有一條：計數數的是「`last_scan` 沒有前進的輪次」。所以——
+    計數數的是「確認沒有發布新版本的輪次」。所以——
 
-    * 上一筆還掛著 `pending`＝那一輪沒跑完＝它也沒更新清單，要算進去；
-    * 但只要清單的版本和上一筆記下的**不一樣**，就代表中間有人成功發布過，
-      連續就斷了，一律歸零。
+    * 上一筆還掛著 `pending`、而且那個行程已經結束＝那一輪沒跑完＝它也沒更新
+      清單，要算進去（還在跑的不算，見 `_round_is_over`）；
+    * 只有在**兩邊的版本都確定、而且不一樣**時才歸零——那代表中間有人成功
+      發布過，連續斷了。讀不出版本（`UNKNOWN_SCAN`）時不歸零：那是「不知道」，
+      不是「變了」。
 
-    🔴 第二輪審查的第 1 項就是少了後面這半：成功寫了清單卻沒來得及收尾時，
-    下一輪會從舊計數繼續加，於是「實際只失敗 1 輪」被報成「連續 4 輪」。
-    版本比對讓計數自己癒合——不管中間掉了幾筆帳，清單一動就重來。
+    🔴 第二輪審查的第 1 項是少了歸零這半（成功寫了清單卻沒來得及收尾，下一輪
+    從舊計數繼續加，「實際只失敗 1 輪」被報成「連續 4 輪」）；🔴 第三輪審查的
+    第 1 項則是歸零條件太寬（讀檔失敗被當成版本變動，把真的連續失敗洗掉）。
     """
     fails = prev.get('consecutive_failures')
     if not isinstance(fails, int) or isinstance(fails, bool) or fails < 0:
         fails = 0
-    if prev.get('pending'):
+    if prev.get('pending') and _round_is_over(prev):
         fails += 1
-    if prev and prev.get('inventory_scan') != scan:
-        return 0                      # 中間有成功發布過，連續斷掉
+    if prev and scan is not UNKNOWN_SCAN and prev.get('inventory_scan') != scan:
+        return 0                      # 確認中間成功發布過，連續斷掉
     return fails
 
 
 def _write(ok: bool, reason=None, count=None, fails: int = 0, pending: bool = False,
-           scan=None, base: str = None, now=None) -> dict:
+           scan=None, pid: int = None, base: str = None, now=None) -> dict:
     from datetime import datetime as _dt
     from geobingan_sync import step_results
     stamp = now or _dt.now()
@@ -123,7 +176,11 @@ def _write(ok: bool, reason=None, count=None, fails: int = 0, pending: bool = Fa
         'ok': bool(ok),
         'pending': bool(pending) and not ok,
         'consecutive_failures': fails,
-        'inventory_scan': scan,
+        # UNKNOWN_SCAN 不落檔（它不是一個版本）：寫 None 會讓下一輪把它讀成
+        # 「沒有版本」而誤判成版本變動，正是第三輪審查那條。呼叫端負責在讀不到
+        # 時沿用開頭那次讀到的值。
+        'inventory_scan': None if scan is UNKNOWN_SCAN else scan,
+        'pid': pid,
         'count': count,
         'reason': None if ok else _short_reason(reason or '原因未記錄'),
     }
@@ -141,22 +198,31 @@ def record_result(ok: bool, reason=None, count=None, began_with: int = None,
                   base: str = None, now=None, inventory_path: str = None) -> dict:
     """收尾：把這一輪的結論寫下來。**判準是「清單這一輪有沒有前進」。**
 
-    不是看 `ok`，而是看 `last_scan` 跟這一輪開頭讀到的是不是同一個值——
-    那正是這盞燈要量的東西。掃描丟例外但清單其實已經寫出去了的情況下，
-    這一輪不算失敗；反過來，回傳成功卻沒有新版本也不會被算成成功。
+    三種結果，刻意分開（🔴 第三輪審查的第 4 項：原本 `ok=True` 會無條件歸零，
+    等於計數實際數的是「版本沒變**而且**呼叫端沒說成功」，和講好的定義不符）：
 
-    `began_with` 是 `begin_round()` 當下算出的已結論失敗輪數；沒給就當場重算
-    （直接呼叫這支的測試、或未來新增的呼叫點都還是對的）。
+    * 確認發布了新版本           → 歸零
+    * 自稱成功、但版本沒動或讀不到 → 維持原值（不加也不歸零）
+    * 其餘                       → 加一
+
+    `began_with` 是 `begin_round()` 當下算出的已結論失敗輪數。沒給就當場重算，
+    而且**不會把自己這一輪的 pending 再算一次**——靠紀錄裡的 PID 認得出那是
+    自己寫的（🔴 第三輪審查的第 3 項：原本重算會多加一輪）。
     """
+    prev = _previous(base)
+    began_scan = prev.get('inventory_scan')
     scan = published_scan(inventory_path)
     if began_with is None:
-        began_with = _concluded_failures(_previous(base), scan)
-    # 「這一輪有沒有更新清單」＝版本變了，或這一步自己說成功了。
-    # 兩個條件都成立才算失敗，是刻意偏寬：這是安全網的計數，門檻又只有 2，
-    # 寧可晚一輪亮，也不要把成功的輪次算成失敗而誤報。
-    published = scan is not None and scan != _previous(base).get('inventory_scan')
-    fails = 0 if (published or ok) else began_with + 1
-    return _write(ok=ok, reason=reason, count=count, fails=fails, scan=scan,
+        began_with = _concluded_failures(prev, scan)
+
+    if scan is not UNKNOWN_SCAN and scan != began_scan:
+        fails = 0                     # 確認這一輪把清單推進了
+    elif ok:
+        fails = began_with            # 自稱成功卻沒有新版本：不加也不歸零
+    else:
+        fails = began_with + 1
+    return _write(ok=ok, reason=reason, count=count, fails=fails,
+                  scan=began_scan if scan is UNKNOWN_SCAN else scan,
                   base=base, now=now)
 
 
