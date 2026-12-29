@@ -515,25 +515,28 @@ INVENTORY_FAIL_WARN = 2
 INVENTORY_FAIL_ERROR = 3
 
 
-def _inventory_failure_streak(result_base=None, scanned=None):
+def _inventory_failure_streak(result_base=None, published_scan=None):
     """讀步驟 1.5 自己寫下的連續失敗輪數。回 `(輪數, 最近原因, 不可用的理由)`。
 
     **檔案不存在 → 不出聲**（輪數 0、理由 None）：步驟 1.5 第一次跑完之前它本來
     就不存在，拿「檔案不在」當失敗，新機器、新分支一上線就會紅。真的「清單很舊」
     有另外兩條判準在看（`last_scan` 本身就是證據），不必靠這一條兜底。
+    這條的殘留風險寫在 `check_pdf_inventory_freshness` 的 docstring 裡。
 
     **檔案在、但讀不出計數 → 要說出來**：那是安全網自己壞了。這裡刻意不把它摺成
     0——本專案為了「未取得被當成 0」已經流血三次（見 `step_results` 檔頭的 119 輪
     synced=0、`drive_inventory` 的 `pdfs: null` → 「0 筆」綠燈、#125 review P1）。
     **未取得 ≠ 0。**
 
-    🔴 **計數比清單還舊 → 也不可用**（2026-12-29 第一輪外部審查，Codex）：結果檔
-    寫不進去時（權限、磁碟滿）程式只印警告就繼續，於是計數會停在舊值。正常順序
-    一定是先寫清單再寫結果，所以 `generated_at < last_scan` 代表「清單更新了、
-    計數沒跟上」。不擋的話會冒出自相矛盾的告警——「清單 12-29 掃描、44314 筆」
-    旁邊寫著「連續 3 輪沒更新清單」，而後者是假的。
+    🔴 **計數記的版本和現在的清單對不上 → 不是證據，而且不必出聲**
+    （2026-12-29 第二輪外部審查）：那代表清單在這筆帳之後又被成功發布過，連續
+    已經斷了，只是帳還沒補上——那是好消息，不是故障。這裡刻意用清單自己的
+    `last_scan` 做**版本比對**，不比兩個檔案的寫入時間先後：牆鐘會因校時、時區、
+    不同行程而互相矛盾（第一版就是這樣在正常收尾的空檔誤報「計數沒跟上」），
+    而 `last_scan` 兩邊看到的是產生端寫的同一個值。
+    舊版程式寫的結果檔沒有這個欄位，於是一律視為對不上——新判準在步驟 1.5 用
+    新版跑過一輪之前保持安靜，那正是升級時想要的行為。
     """
-    from datetime import datetime as _dt
     from geobingan_sync import step_results
     path = step_results.path_for(step_results.INVENTORY, result_base)
     if not os.path.exists(path):
@@ -542,14 +545,8 @@ def _inventory_failure_streak(result_base=None, scanned=None):
     fails = data.get('consecutive_failures') if isinstance(data, dict) else None
     if not isinstance(fails, int) or isinstance(fails, bool) or fails < 0:
         return 0, None, '結果檔讀不出連續失敗次數'
-    if scanned is not None:
-        try:
-            generated = _dt.fromisoformat(str(data.get('generated_at')))
-        except (TypeError, ValueError):
-            return 0, None, '結果檔沒有可用的寫入時間，無法確認計數跟得上清單'
-        if generated < scanned:
-            return 0, None, (f'結果檔（{generated:%Y-%m-%d %H:%M}）比清單的掃描時間還舊'
-                             f'——計數沒跟上，可能是結果寫不進去')
+    if data.get('inventory_scan') != published_scan:
+        return 0, None, None
     return fails, (data.get('reason') or '原因未記錄'), None
 
 
@@ -575,8 +572,12 @@ def check_pdf_inventory_freshness(inventory_path=None, sync_path=None, now=None,
     連 2 輪 → warning、連 3 輪 → error，成功一次由產生端歸零。
     **計數由產生端寫、這裡只讀不數**——要消費端去數，就只能從日誌人話裡撈。
 
-    計數只有在「不比清單舊」的時候才算證據——結果檔寫不進去時它會停在舊值，
-    拿它判燈會冒出自相矛盾的告警（詳見 `_inventory_failure_streak`）。
+    計數只有在「它記的清單版本就是現在這一版」的時候才算證據（詳見
+    `_inventory_failure_streak`）。**已知的殘餘缺口**：如果結果檔從頭到尾
+    都寫不出來（目錄權限、磁碟滿），這一條會一直保持安靜。那種情況下清單若
+    仍在更新就沒有實害；若清單也停了，接手的是上面那條相對判準與 14 天那條，
+    以及每一輪執行摘要裡的「清單: 未取得」。真正沒人看的只剩「連假 ＋ 寫不進去
+    ＋ 掃描也壞掉」同時成立這個角落。
 
     `result_base` 只給測試注入結果檔的位置用。
     """
@@ -631,8 +632,8 @@ def check_pdf_inventory_freshness(inventory_path=None, sync_path=None, now=None,
 
     # 絕對判準。放在相對判準後面：相對判準講得出「落後幾天」這個更具體的形狀，
     # 兩條都成立時先講它。但它凍結的時候（兩邊一起停），下面這條照樣會亮。
-    fails, fail_reason, counter_problem = _inventory_failure_streak(result_base,
-                                                                   scanned=scanned)
+    fails, fail_reason, counter_problem = _inventory_failure_streak(
+        result_base, published_scan=inv.get('last_scan'))
     if fails >= INVENTORY_FAIL_ERROR:
         return 'error', (f'{base}，步驟 1.5 已連續 {fails} 輪沒更新清單'
                          f'（最近原因：{fail_reason}）'

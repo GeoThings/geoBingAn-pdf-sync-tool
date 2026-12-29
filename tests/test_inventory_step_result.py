@@ -27,6 +27,23 @@ from geobingan_sync.sync_status import format_inventory_line
 #: 時鐘一律凍結：判燈不可以取決於今天幾號（feedback_tests_freeze_clock）。
 NOW = datetime(2026, 12, 29, 8, 6)
 
+#: 連假情境那一組的清單版本（＝ `last_scan`）。計數要跟這個值綁在一起，
+#: 對不上就代表中間清單又被成功發布過、連續已經斷了。
+SCAN = '2026-12-23T10:07:53'
+
+
+@pytest.fixture(autouse=True)
+def _no_real_inventory_file(monkeypatch, tmp_path_factory):
+    """這一檔的測試不得讀到正式／worktree 的 `state/pdf_inventory.json`。
+
+    產生端現在會讀清單的 `last_scan` 當版本，所以不擋的話，計數會取決於本機
+    今天有沒有跑過掃描（同 conftest 那一排 `_no_real_*` 的理由：擋在預設來源）。
+    要驗版本比對的測試自己傳 `inventory_path=`／自己改這個常數。
+    """
+    from geobingan_sync import drive_inventory
+    fake = tmp_path_factory.mktemp('noinv') / 'pdf_inventory.json'   # 刻意不建立
+    monkeypatch.setattr(drive_inventory, 'PDF_INVENTORY_FILE', str(fake))
+
 
 def _inv(tmp_path, last_scan, count=2):
     p = tmp_path / 'pdf_inventory.json'
@@ -44,11 +61,15 @@ def _sync(tmp_path, last_run):
     return str(p)
 
 
-def _result(base, **fields):
-    """直接擺一份步驟 1.5 的結果檔（不跑掃描）。"""
+def _result(base, scan=SCAN, **fields):
+    """直接擺一份步驟 1.5 的結果檔（不跑掃描）。
+
+    `scan` 要和同一支測試裡 `_inv()` 的 `last_scan` 一致，否則健檢會判定
+    「這筆帳記的是別的版本」而不採信——那是 v3 的版本比對，不是 bug。
+    """
     payload = {'ok': False, 'consecutive_failures': 1, 'count': None,
-               'reason': 'TimeoutError: The read operation timed out',
-               'last_success_at': '2026-12-23T10:07:53'}
+               'inventory_scan': scan,
+               'reason': 'TimeoutError: The read operation timed out'}
     payload.update(fields)
     step_results.write(step_results.INVENTORY, payload, now=NOW, base=str(base))
     return str(base)
@@ -100,7 +121,7 @@ class TestTheProducerCounts:
         assert got['ok'] is True
         assert got['consecutive_failures'] == 0
         assert got['count'] == 44314
-        assert got['last_success_at']
+        assert got['pending'] is False
 
     def test_a_long_traceback_does_not_leak_into_the_alert(self, monkeypatch):
         """原因字串會直接進告警與摘要，所以要收斂成一行、有上限。"""
@@ -319,21 +340,34 @@ class TestTheRealCallSite:
         assert '清單: 未取得' in out
 
 
-class TestTheFirstReviewRoundFindings:
-    """2026-12-29 第一輪外部審查（Codex，唯讀）抓到的兩個 major。"""
+def _published(tmp_path, last_scan):
+    """寫一份只有 last_scan 的清單檔，當版本用。"""
+    p = tmp_path / 'published.json'
+    p.write_text(json.dumps({'last_scan': last_scan, 'pdfs': [{'id': 'x'}]}),
+                 encoding='utf-8')
+    return str(p)
 
-    def test_a_killed_scan_still_counts_as_a_round_that_did_not_update(self, tmp_path):
-        """major 3：看門狗殺掉行程時，兩條出口一條都不會走。
+
+class TestTheFirstReviewRoundFindings:
+    """2026-12-29 第一輪外部審查（Codex，唯讀）抓到的 major。"""
+
+    def test_a_killed_scan_is_concluded_as_a_failure_by_the_next_round(self, tmp_path):
+        """看門狗殺掉行程時，兩條出口一條都不會走。
 
         `lib/watchdog.sh` 對整個行程樹發 SIGTERM、寬限後 SIGKILL。原本計數只在
         `scan_and_save()` 回傳或拋例外之後才寫，所以**最該抓的那種卡死**反而
         一輪都不會被計進去。這裡直接 SIGKILL（連 `finally` 都救不了的那種），
-        證明寫前先記的那筆悲觀紀錄留得下來。
+        證明寫前先記的那筆 `pending` 留得下來、而且下一輪開頭會把它認定成失敗。
+
+        （第二輪審查之後改成「下一輪回頭認定」，不是開頭就加一——否則正常的第
+        三輪才剛開始掃描就會被報成「連續 3 輪」。）
         """
+        import select
         import subprocess
         import time
         base = tmp_path / 'state'
         base.mkdir()
+        inv = _published(tmp_path, SCAN)
         driver = tmp_path / 'hang.py'
         driver.write_text(
             'import sys, time\n'
@@ -341,6 +375,7 @@ class TestTheFirstReviewRoundFindings:
             'from geobingan_sync import step_results, drive_inventory\n'
             'from geobingan_sync.steps import refresh_pdf_inventory\n'
             f'step_results._BASE = {str(base)!r}\n'
+            f'drive_inventory.PDF_INVENTORY_FILE = {inv!r}\n'
             'def hang(**kw):\n'
             '    print("SCANNING", flush=True)\n'
             '    time.sleep(300)\n'
@@ -351,12 +386,20 @@ class TestTheFirstReviewRoundFindings:
         proc = subprocess.Popen([sys.executable, str(driver)],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
+            # 🔴 第二輪審查的 minor：readline() 會阻塞，子行程若在印出 SCANNING
+            # 之前就卡住、stdout 又沒關，父行程根本回不到 deadline 判斷。改用
+            # 有期限的 select，逾時就失敗，不會把整套測試拖死。
             deadline = time.time() + 30
+            line = ''
             while time.time() < deadline:
-                if (proc.stdout.readline() or '').startswith('SCANNING'):
+                ready, _, _ = select.select([proc.stdout], [], [], 1.0)
+                if ready:
+                    line = proc.stdout.readline()
+                    if line.startswith('SCANNING'):
+                        break
+                if proc.poll() is not None:
                     break
-            else:
-                pytest.fail('子行程沒有進到掃描')
+            assert line.startswith('SCANNING'), f'子行程沒有進到掃描：{line!r}'
             proc.kill()                      # SIGKILL：沒有 finally、沒有 atexit
             proc.wait(timeout=30)
         finally:
@@ -364,12 +407,15 @@ class TestTheFirstReviewRoundFindings:
                 proc.kill()
 
         got = json.loads((base / 'step_result_inventory.json').read_text(encoding='utf-8'))
-        assert got['ok'] is False
-        assert got['pending'] is True
-        assert got['consecutive_failures'] == 1, '被殺掉的那一輪沒有被算進去'
+        assert got['pending'] is True, '被殺掉的那一輪沒有留下 pending 紀錄'
+        assert got['inventory_scan'] == SCAN
+
+        # 下一輪開頭回頭認定：那一輪沒跑完＝它也沒更新清單。
+        after = refresh_pdf_inventory.begin_round(base=str(base), inventory_path=inv)
+        assert after['consecutive_failures'] == 1
 
     def test_a_failed_round_counts_once_not_twice(self, monkeypatch):
-        """寫前先記之後，收尾不可以再加一次——失敗一輪就是一輪。"""
+        """收尾不可以把開頭已經算過的再加一次——失敗一輪就是一輪。"""
         def boom(**kwargs):
             raise TimeoutError('The read operation timed out')
         monkeypatch.setattr('geobingan_sync.drive_inventory.scan_and_save', boom)
@@ -387,39 +433,112 @@ class TestTheFirstReviewRoundFindings:
             lambda notify=False: None)
         assert refresh_pdf_inventory.main([]) == 0
         got = step_results.read_carryover(step_results.INVENTORY)
-        assert got == {**got, 'ok': True, 'pending': False, 'consecutive_failures': 0}
+        assert (got['ok'], got['pending'], got['consecutive_failures']) == (True, False, 0)
 
-    def test_a_counter_older_than_the_inventory_is_not_evidence(self, tmp_path):
-        """major 2：結果檔寫不進去時計數會停在舊值。
 
-        清單明明 12/29 掃過、44,314 筆，計數卻還停在「連續 3 輪沒更新」——
-        照舊版判準會報 error，而那句話是假的。正常順序一定是先寫清單再寫結果，
-        所以「結果檔比清單舊」就代表計數沒跟上，不可以拿來判燈。
+class TestTheSecondReviewRoundFindings:
+    """2026-12-29 第二輪外部審查（Codex，全新 session）抓到的 major。
+
+    兩個修正原本互相打架：寫前先記會在掃描**之前**落檔，而當時健檢判「計數有沒有
+    跟上」是比兩個檔案的寫入時間先後——於是每一輪正常收尾前的空檔，健檢都會報一次
+    「計數沒跟上，可能是結果寫不進去」，而那是正常順序。現在改成拿清單自己的
+    `last_scan` 做版本比對，時間先後完全不參與判斷。
+    """
+
+    def test_a_round_in_flight_does_not_escalate_the_light(self, tmp_path):
+        """🔴 已失敗 2 輪時，第三輪才剛開始掃描不可以就報「連續 3 輪」。
+
+        那一輪隨後成功也來不及——假的 error 已經寄到人身上了。
         """
         base = tmp_path / 'state'
         base.mkdir()
-        step_results.write(step_results.INVENTORY,
-                           {'ok': False, 'consecutive_failures': 3,
-                            'reason': 'TimeoutError: The read operation timed out'},
-                           now=datetime(2026, 12, 24, 10, 20), base=str(base))
+        _result(base, consecutive_failures=2)
+        inv = _published(tmp_path, SCAN)
+        refresh_pdf_inventory.begin_round(base=str(base), inventory_path=inv)
+
+        got = step_results.read_carryover(step_results.INVENTORY, base=str(base))
+        assert got['pending'] is True
+        assert got['consecutive_failures'] == 2, '進行中的那一輪不可以當場算成失敗'
+
+        level, msg = health_check.check_pdf_inventory_freshness(
+            inventory_path=_inv(tmp_path, SCAN),
+            sync_path=_sync(tmp_path, '2026-12-23T10:30:00'),
+            now=NOW, result_base=str(base))
+        assert level == 'warning', msg
+        assert '連續 2 輪' in msg
+        assert '連續 3 輪' not in msg
+
+    def test_the_window_between_publishing_and_finishing_is_quiet(self, tmp_path):
+        """清單已發布、收尾還沒寫完的那個空檔，不可以報任何假訊息。
+
+        第一版在這裡會報「結果檔比清單的掃描時間還舊——計數沒跟上，可能是結果
+        寫不進去」。那句話是假的：那正是**正常**的寫入順序。
+        """
+        base = tmp_path / 'state'
+        base.mkdir()
+        _result(base, scan=SCAN, consecutive_failures=2, pending=True)
+        level, msg = health_check.check_pdf_inventory_freshness(
+            inventory_path=_inv(tmp_path, '2026-12-29T10:15:00'),   # 已經發布新版
+            sync_path=_sync(tmp_path, '2026-12-29T10:30:00'),
+            now=NOW.replace(day=30), result_base=str(base))
+        assert level == 'ok', msg
+        assert '連續' not in msg and '沒跟上' not in msg
+
+    def test_a_lost_finish_does_not_poison_the_next_round(self, tmp_path):
+        """🔴 第二輪審查第 1 項：成功發布了清單、收尾卻掉了，下一輪的失敗
+        曾經被算成「連續 4 輪」——實際只有成功之後的 1 輪。
+
+        版本比對讓計數自己癒合：清單一動，連續就斷。
+        """
+        base = tmp_path / 'state'
+        base.mkdir()
+        _result(base, scan=SCAN, consecutive_failures=2, pending=True)   # 2 輪失敗＋進行中
+        after_publish = _published(tmp_path, '2026-12-29T10:15:00')      # 清單成功發布了
+
+        began = refresh_pdf_inventory.begin_round(base=str(base),
+                                                 inventory_path=after_publish)
+        assert began['consecutive_failures'] == 0, '清單動過，連續就該斷掉'
+
+        refresh_pdf_inventory.record_result(False, reason='TimeoutError', base=str(base),
+                                           began_with=began['consecutive_failures'],
+                                           inventory_path=after_publish)
+        got = step_results.read_carryover(step_results.INVENTORY, base=str(base))
+        assert got['consecutive_failures'] == 1, '只有成功之後那 1 輪失敗'
+
+    def test_a_counter_from_another_version_is_not_evidence(self, tmp_path):
+        """計數記的版本和現在的清單對不上＝中間成功發布過，不採信也不出聲。"""
+        base = tmp_path / 'state'
+        base.mkdir()
+        _result(base, scan='2026-12-24T10:20:00', consecutive_failures=3)
         level, msg = health_check.check_pdf_inventory_freshness(
             inventory_path=_inv(tmp_path, '2026-12-29T10:15:00'),
             sync_path=_sync(tmp_path, '2026-12-29T10:30:00'),
             now=NOW.replace(day=30), result_base=str(base))
-        assert level == 'warning', msg
-        assert '連續 3 輪' not in msg, '不可以報出一句和清單自相矛盾的話'
-        assert '比清單的掃描時間還舊' in msg
+        assert level == 'ok', msg
+        assert '連續 3 輪' not in msg, '不可以報一句和清單自相矛盾的話'
 
-    def test_a_counter_newer_than_the_inventory_is_still_evidence(self, tmp_path):
-        """對照組：正常順序（先清單後結果）下，絕對判準照樣亮。"""
+    def test_a_counter_on_the_current_version_is_evidence(self, tmp_path):
+        """對照組：版本相符時絕對判準照樣亮，不是被新規則一併關掉。"""
+        base = tmp_path / 'state'
+        base.mkdir()
+        _result(base, scan=SCAN, consecutive_failures=3)
+        level, msg = health_check.check_pdf_inventory_freshness(
+            inventory_path=_inv(tmp_path, SCAN),
+            sync_path=_sync(tmp_path, '2026-12-23T10:30:00'),
+            now=NOW, result_base=str(base))
+        assert level == 'error', msg
+        assert '連續 3 輪' in msg
+
+    def test_an_old_format_record_is_quiet_not_wrong(self, tmp_path):
+        """升級當下：舊版寫的結果檔沒有 inventory_scan，要安靜不要亂報。"""
         base = tmp_path / 'state'
         base.mkdir()
         step_results.write(step_results.INVENTORY,
-                           {'ok': False, 'consecutive_failures': 3, 'reason': 'TimeoutError'},
-                           now=datetime(2026, 12, 29, 10, 20), base=str(base))
+                           {'ok': False, 'consecutive_failures': 5, 'reason': '舊格式'},
+                           now=NOW, base=str(base))
         level, msg = health_check.check_pdf_inventory_freshness(
-            inventory_path=_inv(tmp_path, '2026-12-23T10:07:53'),
+            inventory_path=_inv(tmp_path, SCAN),
             sync_path=_sync(tmp_path, '2026-12-23T10:30:00'),
-            now=NOW.replace(day=30), result_base=str(base))
-        assert level == 'error', msg
-        assert '連續 3 輪' in msg
+            now=NOW, result_base=str(base))
+        assert level == 'ok', msg
+        assert '連續 5 輪' not in msg
