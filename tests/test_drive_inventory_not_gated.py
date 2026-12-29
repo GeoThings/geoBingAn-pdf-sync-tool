@@ -645,12 +645,19 @@ _FRESH_RUN_DRIVER = r'''
 import json, os, sys
 sys.path.insert(0, sys.argv[1])
 
-from geobingan_sync import drive_inventory
+from geobingan_sync import drive_inventory, step_results
 from geobingan_sync.steps import refresh_pdf_inventory
 from geobingan_sync.steps import weekly_snapshot
 
 # 不碰網路、不碰正式 state、不碰任何對外通道：Drive 服務、兩支列舉、趨勢檢查
 # 全部換成合成值，清單也寫到 argv[2] 給的暫存路徑。
+#
+# 🔴 2026-12-29：`step_results._BASE` 也要在這裡改。conftest 的 autouse fixture
+# 只管得到測試自己那個 process，而這支是**子行程**——它的 cwd 是 repo 根，
+# `./state` 就是正式目錄。步驟 1.5 開始寫 `step_result_inventory.json` 之後
+# （pdf-sync/Z-1228-1），上面那句「不碰正式 state」當場變成假的，是
+# `tests/conftest.py` 的全套快照對帳把它抓出來的。
+step_results._BASE = os.path.join(os.path.dirname(sys.argv[2]), 'step_results')
 drive_inventory.PDF_INVENTORY_FILE = sys.argv[2]
 drive_inventory.get_drive_service = lambda: object()
 drive_inventory.list_all_folders = lambda service, did: [{'id': 'f1', 'name': 'A-123'}]
