@@ -20,6 +20,7 @@
   4. 趨勢檢查只有**一個**呼叫端。兩個呼叫端＝兩份進度，遲早有一份漏掉。
 """
 import json
+import ast
 import os
 import re
 import sys
@@ -93,6 +94,12 @@ class TestTheScannerCannotTouchV2:
         會覆寫 SHARED_DRIVE_ID），寫下去就把步驟 1.5 那份（全部啟用城市）蓋成單一
         城市的，而且這條路徑上沒有「0 筆不覆寫」那道保護。
         """
+        # 🔴 2026-12-29：原本是逐行比對字面 `save_pdf_inventory(`，只排除以 `#`
+        # 開頭的行。那分不出「程式碼」和「文字說明」——PR #131 在 docstring 裡
+        # 寫了一句「已沿著 scan_and_save() → save_pdf_inventory() 確認過」，這道網
+        # 就當成第二個寫入者而紅。改成用 AST 找**真正的呼叫節點**：不再誤判註解與
+        # docstring，而且比字面比對更嚴（`save_pdf_inventory (x)` 這種寫法字面網
+        # 也抓不到，AST 抓得到）。
         hits = []
         own = os.path.join('geobingan_sync', 'drive_inventory.py')
         for dirpath, _dirs, files in os.walk(os.path.join(ROOT, 'geobingan_sync')):
@@ -103,9 +110,15 @@ class TestTheScannerCannotTouchV2:
                 rel = os.path.relpath(path, ROOT)
                 if rel == own:
                     continue                      # 定義在這裡，不算呼叫
-                for i, line in enumerate(open(path, encoding='utf-8'), 1):
-                    if 'save_pdf_inventory(' in line and not line.lstrip().startswith('#'):
-                        hits.append(f'{rel}:{i}')
+                tree = ast.parse(open(path, encoding='utf-8').read(), filename=path)
+                for node in ast.walk(tree):
+                    if not isinstance(node, ast.Call):
+                        continue
+                    f = node.func
+                    called = (f.id if isinstance(f, ast.Name)
+                              else f.attr if isinstance(f, ast.Attribute) else None)
+                    if called == 'save_pdf_inventory':
+                        hits.append(f'{rel}:{node.lineno}')
         # 唯一的呼叫點在 drive_inventory.scan_and_save() 裡面（已排除），
         # 所以這裡應該一個都找不到。步驟 2 以前就是在這裡多寫一次。
         assert hits == [], f'inventory 不該有第二個寫入者：{hits}'
