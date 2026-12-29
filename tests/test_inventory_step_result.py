@@ -745,7 +745,8 @@ class TestTheFourthReviewRoundFindings:
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:                      # 等它變成 zombie
                 state = subprocess.run(['ps', '-o', 'state=', '-p', str(child.pid)],
-                                       capture_output=True, text=True).stdout.strip()
+                                       capture_output=True, text=True,
+                                       timeout=5).stdout.strip()
                 if state.upper().startswith('Z'):
                     break
                 time.sleep(0.05)
@@ -774,3 +775,114 @@ class TestTheFourthReviewRoundFindings:
         """PID 不在紀錄裡（舊版寫的）沿用舊行為；明顯不存在的 PID 當它結束了。"""
         assert refresh_pdf_inventory._round_is_over({'pending': True}) is True
         assert refresh_pdf_inventory._round_is_over({'pending': True, 'pid': 0}) is True
+
+
+class TestTheFifthReviewRoundFindings:
+    """2026-12-29 第五輪外部審查（Codex，全新 session）抓到的 major／minor。"""
+
+    def test_an_unknown_initial_version_is_not_a_confirmed_absence(self, tmp_path):
+        """🔴 major 1：`inventory_scan: null` 不可以同時代表兩件事。
+
+        升級後還沒有結果檔、既有清單 S 剛好讀不到版本 → 連失敗兩輪 → 存成
+        `null` → 清單恢復可讀、**仍然是 S** → 下一輪因為 `None != S` 而歸零。
+        期間根本沒有發布新版本（Codex 實測 2 → 0）。
+        """
+        base = tmp_path / 'state'
+        base.mkdir()
+        broken = tmp_path / 'inv.json'
+        broken.write_text('{"last_scan": ', encoding='utf-8')        # 問不出版本
+
+        for _ in range(2):                                          # 連失敗兩輪
+            began = refresh_pdf_inventory.begin_round(base=str(base),
+                                                     inventory_path=str(broken))
+            refresh_pdf_inventory.record_result(False, reason='TimeoutError',
+                                                base=str(base),
+                                                began_with=began['consecutive_failures'],
+                                                inventory_path=str(broken))
+        got = step_results.read_carryover(step_results.INVENTORY, base=str(base))
+        assert got['consecutive_failures'] == 2
+        assert got['inventory_scan'] is None
+        assert got['scan_known'] is False, '沒有版本可沿用時要標明「這個 null 是未知」'
+
+        broken.write_text(json.dumps({'last_scan': SCAN}), encoding='utf-8')  # 恢復可讀
+        began = refresh_pdf_inventory.begin_round(base=str(base),
+                                                 inventory_path=str(broken))
+        assert began['consecutive_failures'] == 2, '未知 → 讀到 S 不是「版本變了」'
+        refresh_pdf_inventory.record_result(False, reason='TimeoutError', base=str(base),
+                                            began_with=began['consecutive_failures'],
+                                            inventory_path=str(broken))
+        got = step_results.read_carryover(step_results.INVENTORY, base=str(base))
+        assert got['consecutive_failures'] == 3
+        assert got['scan_known'] is True, '這次讀到了，之後就以 S 為準'
+
+    def test_a_failed_ps_query_does_not_conclude_a_live_round(self, monkeypatch):
+        """🔴 major 2：`ps` 查詢失敗和「PID 消失」長得一模一樣。
+
+        本機實測 `ps -o state= -p <不存在的 PID>` 是 rc=1 ＋ 空輸出，而 ps 因
+        權限或不支援參數而失敗時也是 rc=1 ＋ 空輸出。原本「沒有 stdout 就當它
+        結束了」會把還在掃描的那一輪算成失敗（已失敗 2 輪時推成假的 3）。
+        """
+        import subprocess
+
+        class _Failed:
+            returncode = 1
+            stdout = ''
+            stderr = 'ps: operation not permitted'
+
+        monkeypatch.setattr(subprocess, 'run', lambda *a, **k: _Failed())
+        # 行程還在（os.kill 成功）＋ ps 查不動 → 保守地當它還在跑。
+        assert refresh_pdf_inventory._round_is_over(
+            {'pid': os.getppid(), 'pending': True}) is False
+
+    def test_a_pid_that_vanished_mid_check_is_still_concluded(self, monkeypatch):
+        """對照組：ps 問不出來、而且 PID 真的不在了，就要認定那一輪結束。"""
+        import subprocess
+
+        class _Gone:
+            returncode = 1
+            stdout = ''
+            stderr = ''
+
+        monkeypatch.setattr(subprocess, 'run', lambda *a, **k: _Gone())
+
+        def _kill(pid, sig):
+            raise ProcessLookupError
+
+        monkeypatch.setattr('os.kill', _kill)      # 模組內是函式內 import，要改 os 本身
+        assert refresh_pdf_inventory._is_zombie(999999) is True
+
+    def test_a_stat_failure_is_unknown_not_a_missing_file(self, tmp_path, monkeypatch):
+        """🔴 major 3：`os.path.exists()` 遇到 stat 失敗也回 False。
+
+        例如清單是指向另一目錄的 symlink，目標目錄暫時無法搜尋，但結果檔目錄
+        仍可正常寫入。那會被當成「確認不存在」而走進歸零那條。
+        """
+        inv = tmp_path / 'inv.json'
+        inv.write_text(json.dumps({'last_scan': SCAN}), encoding='utf-8')
+        real_open, real_stat = open, os.stat
+
+        def _denied(path, *a, **k):
+            if str(path) == str(inv):
+                raise PermissionError(13, 'Permission denied')
+            return real_open(path, *a, **k)
+
+        def _denied_stat(path, *a, **k):
+            if str(path) == str(inv):
+                raise PermissionError(13, 'Permission denied')
+            return real_stat(path, *a, **k)
+
+        # 兩個都要擋才是忠實的情境：目標目錄無法搜尋時，`os.path.exists()` 會
+        # 因為 stat 失敗而回 False（舊實作就是在這裡把它當成「確認不存在」），
+        # 而 open 同樣會被拒絕。只擋 open 的話這支測試在舊實作上也會過——
+        # 那就證明不了什麼。
+        monkeypatch.setattr('os.stat', _denied_stat)
+        monkeypatch.setattr('builtins.open', _denied)
+        assert refresh_pdf_inventory.published_scan(str(inv)) \
+            is refresh_pdf_inventory.UNKNOWN_SCAN
+
+    def test_a_directory_in_place_of_the_inventory_is_unknown(self, tmp_path):
+        """同一條的另一面：路徑是目錄（IsADirectoryError）也是「問不出來」。"""
+        d = tmp_path / 'inv.json'
+        d.mkdir()
+        assert refresh_pdf_inventory.published_scan(str(d)) \
+            is refresh_pdf_inventory.UNKNOWN_SCAN

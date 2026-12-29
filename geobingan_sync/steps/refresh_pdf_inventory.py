@@ -59,9 +59,15 @@ def published_scan(path: str = None):
 
     回傳三種值，**三種必須分得開**：
       * 字串      ＝ 目前發布中的版本
-      * `None`    ＝ 清單檔不存在（還沒有任何版本）
-      * `UNKNOWN_SCAN` ＝ 檔案在、但問不出版本（壞掉、權限、半寫入、
-        `last_scan` 缺值／`null`／空字串／不是字串）
+      * `None`    ＝ 確認不存在（`FileNotFoundError`，還沒有任何版本）
+      * `UNKNOWN_SCAN` ＝ 問不出版本（壞掉、權限、半寫入、`last_scan` 缺值／
+        `null`／空字串／不是字串，以及任何其他存取失敗）
+
+    🔴 第五輪外部審查：原本先用 `os.path.exists()` 分流，可是 `exists()` 遇到
+    `stat` 的 `PermissionError`／部分 I/O 錯誤也回 `False`——那會被當成「確認
+    不存在」而走進歸零那條（實測注入 `stat → PermissionError`，既有版本 S 的
+    失敗計數 2 當場被歸零）。改成直接開檔，**只有確認不存在的例外才是 `None`**，
+    順便也消掉 exists→open 之間的 TOCTOU。
 
     🔴 2026-12-29 第四輪外部審查：原本寫 `.get('last_scan') or None`，於是
     `{}`、`last_scan: null`、空字串全被壓成 `None`——那違反這裡自己的三態設計。
@@ -73,16 +79,15 @@ def published_scan(path: str = None):
     互相矛盾，而 `last_scan` 是**產生端寫的同一個值**，兩邊看到的是同一個事實。
     """
     import json
-    import os
     from geobingan_sync import drive_inventory
     target = path or drive_inventory.PDF_INVENTORY_FILE
-    if not os.path.exists(target):
-        return None
     try:
         with open(target, encoding='utf-8') as f:
             data = json.load(f)
+    except (FileNotFoundError, NotADirectoryError):
+        return None                   # 確認不存在
     except Exception:                                               # noqa: BLE001
-        return UNKNOWN_SCAN
+        return UNKNOWN_SCAN           # 其餘存取失敗一律是「問不出來」
     scan = data.get('last_scan') if isinstance(data, dict) else None
     return scan if isinstance(scan, str) and scan.strip() else UNKNOWN_SCAN
 
@@ -128,6 +133,7 @@ def _is_zombie(pid: int) -> bool:
     macOS 沒有 /proc，所以問 `ps`。問不出來就回 False（當它還活著）——那是
     安全的方向：寧可晚一輪認定，也不要把還在掃描的輪次判成失敗。
     """
+    import os
     import subprocess
     try:
         out = subprocess.run(['ps', '-o', 'state=', '-p', str(pid)],
@@ -135,8 +141,21 @@ def _is_zombie(pid: int) -> bool:
     except Exception:                                               # noqa: BLE001
         return False
     state = (out.stdout or '').strip()
-    if not state:
-        return True                   # ps 看不到它了＝已經結束
+    if out.returncode != 0 or not state:
+        # 🔴 第五輪外部審查：原本「沒有 stdout 就當它結束了」。可是本機實測
+        # `ps -o state= -p <不存在的 PID>` 正是 rc=1 ＋ 空輸出，而 ps 因權限或
+        # 不支援參數而失敗時**長得一模一樣**——於是查詢失敗會把還在掃描的那一輪
+        # 算成失敗（注入 rc=1、stderr='operation not permitted' 已重現）。
+        # 用再問一次 kill 來分辨：行程真的不在了才算結束，問不出來就保守地
+        # 當它還在跑（和這支 docstring 講的一致）。
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True               # 它真的在這兩步之間消失了
+        except OSError:
+            pass
+        return False
+    # 本機實測：活著是 rc=0 ＋ 'S'，zombie 是 rc=0 ＋ 'Z'，回收後是 rc=1 ＋ 空。
     return state[0].upper() == 'Z'
 
 
@@ -163,10 +182,25 @@ def begin_round(base: str = None, now=None, inventory_path: str = None) -> dict:
     # 讀不到版本時沿用前一筆記的，不可以寫成 None：下一輪會把 None 讀成
     # 「沒有版本」而誤判成版本變動，連續次數就被洗掉了（同第三輪審查第 1 項，
     # 這裡是同一個坑的另一半，是本檔新測試自己抓出來的）。
+    value, known = _resolve_scan(scan, prev)
     return _write(ok=False, pending=True, fails=fails, base=base, now=now,
-                  scan=prev.get('inventory_scan') if scan is UNKNOWN_SCAN else scan,
-                  pid=os.getpid(),
+                  scan=value, scan_known=known, pid=os.getpid(),
                   reason='這一輪還沒跑完（行程被終止或當掉就會停在這裡）')
+
+
+def _resolve_scan(scan, prev: dict):
+    """把這一輪讀到的版本和前一筆記的合併成 `(要存的值, 是不是確定的)`。
+
+    🔴 第五輪外部審查：`inventory_scan: null` 原本同時代表「確認沒有版本」和
+    「問不出來」。觸發序列：升級後還沒有結果檔、既有清單 S 剛好讀不到版本 →
+    連失敗兩輪 → 存成 `inventory_scan: null, consecutive_failures: 2` → 清單
+    恢復可讀、**仍然是 S** → 下一輪因為 `None != S` 而歸零（實測 2 → 0）。
+    期間根本沒有發布新版本。所以「確不確定」要自己佔一個欄位。
+    """
+    if scan is not UNKNOWN_SCAN:
+        return scan, True                      # 讀到了，或確認不存在
+    return prev.get('inventory_scan'), bool(prev.get('scan_known', True)) \
+        and 'inventory_scan' in prev
 
 
 def _previous(base: str = None) -> dict:
@@ -195,13 +229,15 @@ def _concluded_failures(prev: dict, scan) -> int:
         fails = 0
     if prev.get('pending') and _round_is_over(prev):
         fails += 1
-    if prev and scan is not UNKNOWN_SCAN and prev.get('inventory_scan') != scan:
-        return 0                      # 確認中間成功發布過，連續斷掉
+    if (prev and scan is not UNKNOWN_SCAN and prev.get('scan_known', True)
+            and prev.get('inventory_scan') != scan):
+        return 0                      # 兩邊都確定且不同＝中間成功發布過，連續斷掉
     return fails
 
 
 def _write(ok: bool, reason=None, count=None, fails: int = 0, pending: bool = False,
-           scan=None, pid: int = None, base: str = None, now=None) -> dict:
+           scan=None, scan_known: bool = True, pid: int = None,
+           base: str = None, now=None) -> dict:
     from datetime import datetime as _dt
     from geobingan_sync import step_results
     stamp = now or _dt.now()
@@ -211,8 +247,9 @@ def _write(ok: bool, reason=None, count=None, fails: int = 0, pending: bool = Fa
         'consecutive_failures': fails,
         # UNKNOWN_SCAN 不落檔（它不是一個版本）：寫 None 會讓下一輪把它讀成
         # 「沒有版本」而誤判成版本變動，正是第三輪審查那條。呼叫端負責在讀不到
-        # 時沿用開頭那次讀到的值。
+        # 時沿用開頭那次讀到的值，並用 scan_known 標明那個值確不確定。
         'inventory_scan': None if scan is UNKNOWN_SCAN else scan,
+        'scan_known': bool(scan_known) and scan is not UNKNOWN_SCAN,
         'pid': pid,
         'count': count,
         'reason': None if ok else _short_reason(reason or '原因未記錄'),
@@ -244,19 +281,20 @@ def record_result(ok: bool, reason=None, count=None, began_with: int = None,
     """
     prev = _previous(base)
     began_scan = prev.get('inventory_scan')
+    began_known = bool(prev.get('scan_known', True))
     scan = published_scan(inventory_path)
     if began_with is None:
         began_with = _concluded_failures(prev, scan)
 
-    if scan is not UNKNOWN_SCAN and scan != began_scan:
-        fails = 0                     # 確認這一輪把清單推進了
+    if scan is not UNKNOWN_SCAN and began_known and scan != began_scan:
+        fails = 0                     # 兩邊都確定且不同＝這一輪把清單推進了
     elif ok:
-        fails = began_with            # 自稱成功卻沒有新版本：不加也不歸零
+        fails = began_with            # 自稱成功卻沒有確認到新版本：不加也不歸零
     else:
         fails = began_with + 1
+    value, known = _resolve_scan(scan, prev)
     return _write(ok=ok, reason=reason, count=count, fails=fails,
-                  scan=began_scan if scan is UNKNOWN_SCAN else scan,
-                  base=base, now=now)
+                  scan=value, scan_known=known, base=base, now=now)
 
 
 def main(argv=None) -> int:
