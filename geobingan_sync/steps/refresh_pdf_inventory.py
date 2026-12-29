@@ -47,8 +47,31 @@ def _short_reason(text) -> str:
     return one_line
 
 
-def record_result(ok: bool, reason=None, count=None, base: str = None, now=None) -> dict:
+def begin_round(base: str = None, now=None) -> dict:
+    """進掃描之前**先把這一輪記成失敗**（寫前先記），跑完再用真正的結果覆寫。
+
+    🔴 2026-12-29 第一輪外部審查（Codex）抓到的：原本只在 `scan_and_save()`
+    回傳或拋例外之後才寫。可是看門狗（`lib/watchdog.sh`）是對整個行程樹發
+    SIGTERM、寬限後 SIGKILL——**掃描卡死被殺掉時，那兩條出口一條都不會走**，
+    計數就不會加。於是「連續 N 輪沒更新」這盞燈，對最該抓的那種卡死永遠不亮。
+
+    寫前先記之後，行程在中間被殺掉，留下的就是這筆悲觀紀錄——而那正是事實：
+    這一輪沒有更新清單。SIGKILL 也擋不掉，因為紀錄在被殺之前就落檔了。
+
+    代價：掃描進行中，檔案裡的計數已經含這一輪（`pending: True`）。健檢 08:00
+    與同步 10:00 不重疊，而且就算在掃描途中去看，「最近一輪還沒更新清單」本來
+    就是真的，不是誤報。
+    """
+    return record_result(False, pending=True, bump_from_disk=True, base=base, now=now,
+                         reason='這一輪還沒跑完（行程被終止或當掉就會停在這裡）')
+
+
+def record_result(ok: bool, reason=None, count=None, fails=None, pending=False,
+                  bump_from_disk=True, base: str = None, now=None) -> dict:
     """把這一步的成敗寫成資料；**連續失敗次數由產生端累加**，不讓消費端去數。
+
+    `fails` 給收尾用：`begin_round()` 已經替這一輪加過一次，收尾時把它帶進來
+    就不會再加第二次（失敗一輪只算一輪）。成功一律歸零，與 `fails` 無關。
 
     為什麼不讓健檢數（同 `step_results` 那層的理由）：消費端要數，就只能從
     日誌人話裡撈，而人話會改、漂掉不會有人知道。何況健檢一天只跑一次、同步
@@ -66,9 +89,19 @@ def record_result(ok: bool, reason=None, count=None, base: str = None, now=None)
     if not isinstance(prev_fails, int) or isinstance(prev_fails, bool) or prev_fails < 0:
         prev_fails = 0
 
+    if ok:
+        fail_count = 0
+    elif fails is not None:                     # 收尾：這一輪開頭已經加過了
+        fail_count = fails
+    elif bump_from_disk:
+        fail_count = prev_fails + 1
+    else:
+        fail_count = prev_fails
+
     payload = {
         'ok': bool(ok),
-        'consecutive_failures': 0 if ok else prev_fails + 1,
+        'pending': bool(pending) and not ok,
+        'consecutive_failures': fail_count,
         'count': count,
         'reason': None if ok else _short_reason(reason or '原因未記錄'),
     }
@@ -99,6 +132,9 @@ def main(argv=None) -> int:
 
     from geobingan_sync.drive_inventory import scan_and_save
 
+    # 寫前先記：掃描卡死被看門狗殺掉時，這筆悲觀紀錄就是這一輪的結論。
+    carried = begin_round().get('consecutive_failures')
+
     try:
         pdfs, saved = scan_and_save(allow_empty_drives=args.allow_empty_drive)
     except Exception as e:                                          # noqa: BLE001
@@ -111,7 +147,7 @@ def main(argv=None) -> int:
         # 12/28、12/29 四輪健檢全是 ok。程式碼裡宣稱「有人在盯」的註解，正是下一個
         # 人不再去查的原因。現在改成：成敗寫成資料（下面 record_result），健檢多一條
         # 不依賴 last_run 的絕對判準。
-        fail = record_result(False, reason=f'{type(e).__name__}: {e}')
+        fail = record_result(False, reason=f'{type(e).__name__}: {e}', fails=carried)
         print(f"❌ 雲端硬碟掃描失敗: {type(e).__name__}: {e}")
         print(f"   清單這輪沒有更新（連續 {fail.get('consecutive_failures')} 輪）；"
               f"健檢的「雲端硬碟清單」連 2 輪轉 ⚠️、連 3 輪轉 ❌。")
@@ -119,7 +155,7 @@ def main(argv=None) -> int:
     print(f"✅ 雲端硬碟 PDF 共 {len(pdfs)} 筆")
     if not saved:
         # 清單沒更新就不要拿它算趨勢：舊清單算出來的「下滑」就是 12/07 那則假警報。
-        fail = record_result(False, count=len(pdfs),
+        fail = record_result(False, count=len(pdfs), fails=carried,
                              reason='掃描完成但清單沒有存檔（存檔前的檢查沒過）')
         print(f"⚠️  清單這輪沒有更新，跳過月度趨勢檢查（未取得 ≠ 0）"
               f"；連續 {fail.get('consecutive_failures')} 輪")

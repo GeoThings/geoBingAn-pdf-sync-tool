@@ -317,3 +317,109 @@ class TestTheRealCallSite:
                         datetime(2026, 12, 28, 10, 15), '2026-12-29T10:00:04')
         assert '44,291' not in out
         assert '清單: 未取得' in out
+
+
+class TestTheFirstReviewRoundFindings:
+    """2026-12-29 第一輪外部審查（Codex，唯讀）抓到的兩個 major。"""
+
+    def test_a_killed_scan_still_counts_as_a_round_that_did_not_update(self, tmp_path):
+        """major 3：看門狗殺掉行程時，兩條出口一條都不會走。
+
+        `lib/watchdog.sh` 對整個行程樹發 SIGTERM、寬限後 SIGKILL。原本計數只在
+        `scan_and_save()` 回傳或拋例外之後才寫，所以**最該抓的那種卡死**反而
+        一輪都不會被計進去。這裡直接 SIGKILL（連 `finally` 都救不了的那種），
+        證明寫前先記的那筆悲觀紀錄留得下來。
+        """
+        import subprocess
+        import time
+        base = tmp_path / 'state'
+        base.mkdir()
+        driver = tmp_path / 'hang.py'
+        driver.write_text(
+            'import sys, time\n'
+            f'sys.path.insert(0, {os.path.dirname(os.path.dirname(os.path.abspath(__file__)))!r})\n'
+            'from geobingan_sync import step_results, drive_inventory\n'
+            'from geobingan_sync.steps import refresh_pdf_inventory\n'
+            f'step_results._BASE = {str(base)!r}\n'
+            'def hang(**kw):\n'
+            '    print("SCANNING", flush=True)\n'
+            '    time.sleep(300)\n'
+            'drive_inventory.scan_and_save = hang\n'
+            'refresh_pdf_inventory.main([])\n',
+            encoding='utf-8')
+
+        proc = subprocess.Popen([sys.executable, str(driver)],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.time() + 30
+            while time.time() < deadline:
+                if (proc.stdout.readline() or '').startswith('SCANNING'):
+                    break
+            else:
+                pytest.fail('子行程沒有進到掃描')
+            proc.kill()                      # SIGKILL：沒有 finally、沒有 atexit
+            proc.wait(timeout=30)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+        got = json.loads((base / 'step_result_inventory.json').read_text(encoding='utf-8'))
+        assert got['ok'] is False
+        assert got['pending'] is True
+        assert got['consecutive_failures'] == 1, '被殺掉的那一輪沒有被算進去'
+
+    def test_a_failed_round_counts_once_not_twice(self, monkeypatch):
+        """寫前先記之後，收尾不可以再加一次——失敗一輪就是一輪。"""
+        def boom(**kwargs):
+            raise TimeoutError('The read operation timed out')
+        monkeypatch.setattr('geobingan_sync.drive_inventory.scan_and_save', boom)
+        refresh_pdf_inventory.main([])
+        got = step_results.read_carryover(step_results.INVENTORY)
+        assert got['consecutive_failures'] == 1
+        assert got['pending'] is False, '收尾過的紀錄不該還掛著 pending'
+        assert 'TimeoutError' in got['reason'], '收尾要蓋掉「還沒跑完」那句'
+
+    def test_a_successful_round_clears_the_pending_record(self, monkeypatch):
+        monkeypatch.setattr('geobingan_sync.drive_inventory.scan_and_save',
+                            lambda **kwargs: ([{'id': 'x'}], True))
+        monkeypatch.setattr(
+            'geobingan_sync.steps.weekly_snapshot.check_monthly_activity_trend',
+            lambda notify=False: None)
+        assert refresh_pdf_inventory.main([]) == 0
+        got = step_results.read_carryover(step_results.INVENTORY)
+        assert got == {**got, 'ok': True, 'pending': False, 'consecutive_failures': 0}
+
+    def test_a_counter_older_than_the_inventory_is_not_evidence(self, tmp_path):
+        """major 2：結果檔寫不進去時計數會停在舊值。
+
+        清單明明 12/29 掃過、44,314 筆，計數卻還停在「連續 3 輪沒更新」——
+        照舊版判準會報 error，而那句話是假的。正常順序一定是先寫清單再寫結果，
+        所以「結果檔比清單舊」就代表計數沒跟上，不可以拿來判燈。
+        """
+        base = tmp_path / 'state'
+        base.mkdir()
+        step_results.write(step_results.INVENTORY,
+                           {'ok': False, 'consecutive_failures': 3,
+                            'reason': 'TimeoutError: The read operation timed out'},
+                           now=datetime(2026, 12, 24, 10, 20), base=str(base))
+        level, msg = health_check.check_pdf_inventory_freshness(
+            inventory_path=_inv(tmp_path, '2026-12-29T10:15:00'),
+            sync_path=_sync(tmp_path, '2026-12-29T10:30:00'),
+            now=NOW.replace(day=30), result_base=str(base))
+        assert level == 'warning', msg
+        assert '連續 3 輪' not in msg, '不可以報出一句和清單自相矛盾的話'
+        assert '比清單的掃描時間還舊' in msg
+
+    def test_a_counter_newer_than_the_inventory_is_still_evidence(self, tmp_path):
+        """對照組：正常順序（先清單後結果）下，絕對判準照樣亮。"""
+        base = tmp_path / 'state'
+        base.mkdir()
+        step_results.write(step_results.INVENTORY,
+                           {'ok': False, 'consecutive_failures': 3, 'reason': 'TimeoutError'},
+                           now=datetime(2026, 12, 29, 10, 20), base=str(base))
+        level, msg = health_check.check_pdf_inventory_freshness(
+            inventory_path=_inv(tmp_path, '2026-12-23T10:07:53'),
+            sync_path=_sync(tmp_path, '2026-12-23T10:30:00'),
+            now=NOW.replace(day=30), result_base=str(base))
+        assert level == 'error', msg
+        assert '連續 3 輪' in msg
