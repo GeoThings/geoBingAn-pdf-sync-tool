@@ -227,6 +227,13 @@ def _concluded_failures(prev: dict, scan) -> int:
     fails = prev.get('consecutive_failures')
     if not isinstance(fails, int) or isinstance(fails, bool) or fails < 0:
         fails = 0
+    if prev and scan is not UNKNOWN_SCAN and not prev.get('scan_known', True):
+        # 🔴 第七輪外部審查：從「沒有基準」變成「讀得到版本」的那一刻，之前累積的
+        # 那段**無法確認連續性**，不可以直接綁到這個版本上。被終止的那一輪也許
+        # 其實已經發布成功了（無從得知），沿用舊帳就會對著一份剛更新的清單告警。
+        # 丟掉那段的代價是零：版本問不出來的期間健檢本來就在報「清單不可用」，
+        # 而且計數會從這一輪重新累積。
+        return 0
     if prev.get('pending') and _round_is_over(prev):
         fails += 1
     if (prev and scan is not UNKNOWN_SCAN and prev.get('scan_known', True)
@@ -286,8 +293,14 @@ def record_result(ok: bool, reason=None, count=None, began_with: int = None,
     if began_with is None:
         began_with = _concluded_failures(prev, scan)
 
-    if scan is not UNKNOWN_SCAN and began_known and scan != began_scan:
-        fails = 0                     # 兩邊都確定且不同＝這一輪把清單推進了
+    confirmed = scan is not UNKNOWN_SCAN and began_known and scan != began_scan
+    # 🔴 第七輪外部審查：沒有基準可比的時候，原本連「這一步自己說存成功了、而且
+    # 現在讀得到版本」都不歸零——於是一個**真的發布了新版本**的輪次會被寫成
+    # 「連續 2 輪沒更新」，健檢對著一份剛更新的清單報假告警。`ok` 的意思就是這一輪
+    # 的 save 成功了，所以此刻讀到的版本就是它寫的，採信它。
+    unverifiable_success = ok and scan is not UNKNOWN_SCAN and not began_known
+    if confirmed or unverifiable_success:
+        fails = 0
     elif ok:
         fails = began_with            # 自稱成功卻沒有確認到新版本：不加也不歸零
     else:

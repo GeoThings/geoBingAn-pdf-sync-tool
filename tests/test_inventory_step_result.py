@@ -807,12 +807,17 @@ class TestTheFifthReviewRoundFindings:
         broken.write_text(json.dumps({'last_scan': SCAN}), encoding='utf-8')  # 恢復可讀
         began = refresh_pdf_inventory.begin_round(base=str(base),
                                                  inventory_path=str(broken))
-        assert began['consecutive_failures'] == 2, '未知 → 讀到 S 不是「版本變了」'
+        # 🔴 第七輪外部審查之後改了這裡的答案：從「沒有基準」變成「讀得到版本」的
+        # 那一刻，之前那段無法確認連續性的帳要丟掉（原本沿用成 2）。被終止的那一輪
+        # 也許其實已經發布成功了，沿用舊帳會對著剛更新的清單告警。
+        assert began['consecutive_failures'] == 0, '無法確認連續性的那段不綁到新版本'
         refresh_pdf_inventory.record_result(False, reason='TimeoutError', base=str(base),
                                             began_with=began['consecutive_failures'],
                                             inventory_path=str(broken))
         got = step_results.read_carryover(step_results.INVENTORY, base=str(base))
-        assert got['consecutive_failures'] == 3
+        # 關鍵仍在：這一輪**自己**的失敗一定要算進去。修正前它會被當成「確認發布」
+        # 而寫成 0——那才是第五輪那條要擋的東西。
+        assert got['consecutive_failures'] == 1
         assert got['scan_known'] is True, '這次讀到了，之後就以 S 為準'
 
     def test_a_failed_ps_query_does_not_conclude_a_live_round(self, monkeypatch):
@@ -888,21 +893,22 @@ class TestTheFifthReviewRoundFindings:
             is refresh_pdf_inventory.UNKNOWN_SCAN
 
 
-class TestTheTwoSidesAgree:
-    """產生端與健檢對「無法確認版本」必須做出一致的選擇。
+class TestTheSeventhReviewRoundFindings:
+    """2026-12-29 第七輪外部審查：我自己上一輪的「修正」反而開出假告警。
 
-    這一條不是外部審查提的，是第五輪修正之後自己拿連假情境實跑測出來的：
-    產生端改成「問不出版本就沿用前一筆、標 `scan_known: false`、計數照樣累計」
-    之後，健檢那側還在拿那個佔位的 `null` 去比對版本，於是把**有效的計數整個
-    丟掉**——已經連 2 輪沒更新，健檢卻回 `ok`。
+    我一度把健檢那條放寬成「`scan_known` 為假時就採信計數」，理由是產生端在
+    問不出版本時照樣累計。審查給出的序列證明那個方向錯了：沒有基準、計數 2，
+    接著那一輪**真的發布了新版本**，健檢卻對著一份剛更新的清單報「連續 2 輪
+    沒更新」——訊息自相矛盾，比漏報更傷。這一組測試把正確的方向釘住。
     """
 
-    def test_a_counter_with_an_unknown_version_is_still_evidence(self, tmp_path):
+    def test_an_unverifiable_counter_is_not_evidence(self, tmp_path):
+        """沒有基準的計數，健檢不採信（而且這段期間清單本來就在報錯）。"""
         base = tmp_path / 'state'
         base.mkdir()
         broken = tmp_path / 'inv.json'
         broken.write_text('{"last_scan": ', encoding='utf-8')
-        for _ in range(2):                                   # 連假期間連失敗兩輪
+        for _ in range(2):
             began = refresh_pdf_inventory.begin_round(base=str(base),
                                                       inventory_path=str(broken))
             refresh_pdf_inventory.record_result(
@@ -911,21 +917,60 @@ class TestTheTwoSidesAgree:
         rec = step_results.read_carryover(step_results.INVENTORY, base=str(base))
         assert (rec['consecutive_failures'], rec['scan_known']) == (2, False)
 
-        # 清單恢復可讀（仍是同一版），同步也停住＝相對判準凍結。
         level, msg = health_check.check_pdf_inventory_freshness(
             inventory_path=_inv(tmp_path, SCAN),
             sync_path=_sync(tmp_path, '2026-12-23T10:30:00'),
             now=NOW, result_base=str(base))
-        assert level == 'warning', msg
-        assert '連續 2 輪' in msg
+        assert level == 'ok', msg
+        assert '連續' not in msg, '沒有基準就不該拿這個計數去告警'
 
-    def test_a_known_version_that_moved_on_is_still_ignored(self, tmp_path):
-        """對照組：版本**確定**且不同時，仍然要把舊帳當成已經斷掉的連續。"""
+    def test_the_unreadable_window_is_not_silent_anyway(self, tmp_path):
+        """放寬的代價是零的理由：版本問不出來時，健檢自己解析清單就會先回 error。"""
         base = tmp_path / 'state'
         base.mkdir()
-        _result(base, consecutive_failures=3, scan='2026-12-14T10:00:00')
-        level, _ = health_check.check_pdf_inventory_freshness(
-            inventory_path=_inv(tmp_path, SCAN),
-            sync_path=_sync(tmp_path, '2026-12-23T10:30:00'),
+        bad = tmp_path / 'pdf_inventory.json'
+        bad.write_text('{"last_scan": ', encoding='utf-8')
+        level, msg = health_check.check_pdf_inventory_freshness(
+            inventory_path=str(bad), sync_path=_sync(tmp_path, '2026-12-23T10:30:00'),
             now=NOW, result_base=str(base))
-        assert level == 'ok'
+        assert level == 'error', msg
+
+    def test_a_round_that_really_published_is_not_reported_as_stalled(self, tmp_path):
+        """🔴 審查序列 3：沒有基準、計數 2，那一輪**真的發布成功**。
+
+        `ok=True` 的意思就是這一輪的 save 成功了，所以此刻讀得到的版本就是它寫的
+        ——要歸零。修正前會寫成「ok:true、連續 2 輪」，健檢隨即對著一份剛更新的
+        清單告警。
+        """
+        base = tmp_path / 'state'
+        base.mkdir()
+        broken = tmp_path / 'inv.json'
+        broken.write_text('{"last_scan": ', encoding='utf-8')
+        _result(base, scan=None, scan_known=False, consecutive_failures=2)
+
+        began = refresh_pdf_inventory.begin_round(base=str(base),
+                                                  inventory_path=str(broken))
+        broken.write_text(json.dumps({'last_scan': '2026-12-29T10:15:00'}),
+                          encoding='utf-8')          # 這一輪把清單推進了
+        refresh_pdf_inventory.record_result(True, count=44314, base=str(base),
+                                            began_with=began['consecutive_failures'],
+                                            inventory_path=str(broken))
+        got = step_results.read_carryover(step_results.INVENTORY, base=str(base))
+        assert got['consecutive_failures'] == 0, '真的發布了就不可以還掛著連續失敗'
+        assert got['ok'] is True
+
+    def test_a_killed_round_that_published_does_not_fire_a_false_alarm(self, tmp_path):
+        """🔴 審查序列 1：沒有基準、計數 2，那一輪發布了 S 但收尾前被終止。
+
+        結果檔停在 `pending`，記的版本是佔位的 `null`。健檢讀到的是一份**剛更新**
+        的清單——此時絕對判準必須閉嘴（放寬版會報「連續 2 輪沒更新」）。
+        """
+        base = tmp_path / 'state'
+        base.mkdir()
+        _result(base, scan=None, scan_known=False, consecutive_failures=2, pending=True)
+        level, msg = health_check.check_pdf_inventory_freshness(
+            inventory_path=_inv(tmp_path, '2026-12-29T10:15:00'),
+            sync_path=_sync(tmp_path, '2026-12-29T10:30:00'),
+            now=NOW, result_base=str(base))
+        assert '連續' not in msg, msg
+        assert level == 'ok', msg

@@ -538,13 +538,17 @@ def _inventory_failure_streak(result_base=None, published_scan=None):
     舊版程式寫的結果檔沒有這個欄位，於是一律視為對不上——新判準在步驟 1.5 用
     新版跑過一輪之前保持安靜，那正是升級時想要的行為。
 
-    🔴 **但結果檔說「那個版本是未知的」時，就不能拿它來判對不對得上**
-    （2026-12-29 第五輪修正之後自己測出來的）：產生端現在會在問不出版本時沿用
-    前一筆並把 `scan_known` 標成 `false`，計數照樣正確累計。消費端若還拿那個
-    佔位的 `null` 去比對，就會把**有效的計數整個丟掉**——實測連假情境下已經
-    連 2 輪沒更新，健檢卻回 `ok`（下一輪讀得到版本後才補亮，等於門檻晚一輪）。
-    兩側的判準必須一致：產生端在無法確認時選擇「不歸零」，消費端在無法確認時
-    就要選擇「採信計數」。
+    🔴 **「版本未知」的計數不是證據，這裡刻意不採信**（2026-12-29 第七輪外部
+    審查）：我一度把這條放寬成「`scan_known` 為假時就採信計數」，理由是產生端
+    在問不出版本時照樣累計。**那個方向是錯的**——審查給出的序列是：沒有基準、
+    計數 2，接著那一輪**真的發布了新版本 S** 卻在收尾前被終止，健檢讀到的是一份
+    剛更新的清單，卻還報「連續 2 輪沒更新」。那種假告警比漏報更糟：訊息裡同時
+    印著「清單 2026-12-29 掃描」和「連續 2 輪沒更新」，**自相矛盾，讀的人會
+    從此不信這盞燈**。
+
+    放寬之後要付的代價其實是零：版本問不出來的那段期間，這支函式**自己解析清單
+    就會先回 error**（清單壞掉本來就是更該講的事），所以不會有告警真空；而產生端
+    下一輪讀得到版本時就重新建立基準，靜音最多一輪。
     """
     from geobingan_sync import step_results
     path = step_results.path_for(step_results.INVENTORY, result_base)
@@ -554,8 +558,8 @@ def _inventory_failure_streak(result_base=None, published_scan=None):
     fails = data.get('consecutive_failures') if isinstance(data, dict) else None
     if not isinstance(fails, int) or isinstance(fails, bool) or fails < 0:
         return 0, None, '結果檔讀不出連續失敗次數'
-    if data.get('scan_known', True) and data.get('inventory_scan') != published_scan:
-        return 0, None, None          # 版本確定且不同＝中間成功發布過，帳還沒補上
+    if data.get('inventory_scan') != published_scan:
+        return 0, None, None
     return fails, (data.get('reason') or '原因未記錄'), None
 
 
