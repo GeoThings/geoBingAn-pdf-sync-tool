@@ -208,10 +208,15 @@ class TestTheHolidayBlindSpot:
         assert level == 'ok'
 
     def test_the_relative_criterion_still_wins_when_both_apply(self, tmp_path):
-        """同步有跑、清單落後——那個形狀更具體，訊息要講得出落後幾天。"""
+        """同步有跑、清單落後——那個形狀更具體，訊息要講得出落後幾天。
+
+        🔴 2026-12-29 第四輪外部審查：這支原本 `_result()` 沿用預設版本（12/23），
+        清單卻是 12/14，於是計數根本不被採信——「兩條判準同時成立時的優先序」
+        這個宣稱是空轉的。版本改成和清單一致，兩條才真的同時成立。
+        """
         base = tmp_path / 'state'
         base.mkdir()
-        _result(base, consecutive_failures=3)
+        _result(base, consecutive_failures=3, scan='2026-12-14T10:00:00')
         level, msg = health_check.check_pdf_inventory_freshness(
             inventory_path=_inv(tmp_path, '2026-12-14T10:00:00'),
             sync_path=_sync(tmp_path, '2026-12-28T10:30:00'),
@@ -241,16 +246,29 @@ class TestTheHolidayBlindSpot:
         assert '瞎的' in msg
 
     def test_the_real_2026_12_28_state_does_not_false_alarm(self, tmp_path):
-        """結案條件④：拿 12/28 那輪的真實數字跑一次，不可以誤報。"""
+        """結案條件④：拿 12/28 那輪的真實數字跑一次，不可以誤報。
+
+        🔴 2026-12-29 第四輪外部審查：這支原本的結果檔版本也和清單對不上，計數
+        完全不被採信——Codex 實測把計數改成 99 仍然回 `ok`。版本對齊之後，這支
+        才真的在證明「計數是 0 的時候不會誤報」；下面那段反向對照就是那個證明。
+        """
         base = tmp_path / 'state'
         base.mkdir()
-        _result(base, ok=True, consecutive_failures=0, count=44291, reason=None)
-        level, msg = health_check.check_pdf_inventory_freshness(
-            inventory_path=_inv(tmp_path, '2026-12-28T10:15:26.707494', count=3),
-            sync_path=_sync(tmp_path, '2026-12-28T10:28:43'),
-            now=datetime(2026, 12, 29, 8, 6), result_base=str(base))
+        real_scan = '2026-12-28T10:15:26.707494'
+        _result(base, ok=True, consecutive_failures=0, count=44291, reason=None,
+                scan=real_scan)
+        kwargs = dict(inventory_path=_inv(tmp_path, real_scan, count=3),
+                      sync_path=_sync(tmp_path, '2026-12-28T10:28:43'),
+                      now=datetime(2026, 12, 29, 8, 6), result_base=str(base))
+        level, msg = health_check.check_pdf_inventory_freshness(**kwargs)
         assert level == 'ok', msg
         assert '2026-12-28 掃描' in msg
+
+        # 反向對照：同一份 state，只把計數換成 3，就必須紅。證明上面那個 ok
+        # 是「計數真的被看了而且是 0」，不是「計數被忽略」。
+        _result(base, ok=False, consecutive_failures=3, count=None,
+                reason='TimeoutError', scan=real_scan)
+        assert health_check.check_pdf_inventory_freshness(**kwargs)[0] == 'error'
 
 
 class TestTheRunSummaryLine:
@@ -660,3 +678,99 @@ class TestTheThirdReviewRoundFindings:
             inventory_path=_published(newer, '2026-12-29T10:15:00'))
         got = step_results.read_carryover(step_results.INVENTORY, base=str(base))
         assert got['consecutive_failures'] == 0
+
+
+class TestTheFourthReviewRoundFindings:
+    """2026-12-29 第四輪外部審查（Codex，全新 session）抓到的 major／minor。"""
+
+    @pytest.mark.parametrize('body', [
+        '{}',                                  # 合法 JSON，沒有 last_scan
+        '{"last_scan": null}',
+        '{"last_scan": ""}',
+        '{"last_scan": "   "}',
+        '{"last_scan": 1766000000}',           # 不是字串
+        '[]',                                  # 合法 JSON，但不是 dict
+    ])
+    def test_a_file_without_a_usable_version_is_unknown_not_none(self, tmp_path, body):
+        """🔴 major 1：`.get('last_scan') or None` 違反自己的三態設計。
+
+        檔案在、但問不出版本時回 `None`，而 `None` 和前一筆記的版本不一樣，
+        就被當成「中間成功發布過」而把連續失敗次數洗掉。
+        """
+        f = tmp_path / f'inv-{abs(hash(body))}.json'
+        f.write_text(body, encoding='utf-8')
+        assert refresh_pdf_inventory.published_scan(str(f)) \
+            is refresh_pdf_inventory.UNKNOWN_SCAN, body
+
+    def test_a_blip_in_the_inventory_does_not_reset_the_streak(self, tmp_path):
+        """🔴 major 1 的完整序列（Codex 實測原本兩次收尾都是 1，應該累計）。
+
+        原版本 S 已失敗 2 輪 → 清單暫時變成 `{}` → 本輪失敗 → 清單恢復成 S
+        → 再失敗一次。期間**根本沒有發布過新版本**，所以要一路累計到 4。
+        """
+        base = tmp_path / 'state'
+        base.mkdir()
+        inv = tmp_path / 'pdf_inventory.json'
+        inv.write_text(json.dumps({'last_scan': SCAN}), encoding='utf-8')
+        _result(base, scan=SCAN, consecutive_failures=2)
+
+        inv.write_text('{}', encoding='utf-8')                      # 這一輪讀不到版本
+        began = refresh_pdf_inventory.begin_round(base=str(base), inventory_path=str(inv))
+        refresh_pdf_inventory.record_result(False, reason='TimeoutError', base=str(base),
+                                           began_with=began['consecutive_failures'],
+                                           inventory_path=str(inv))
+        after_blip = step_results.read_carryover(step_results.INVENTORY, base=str(base))
+        assert after_blip['consecutive_failures'] == 3
+        assert after_blip['inventory_scan'] == SCAN, '讀不到就要沿用，不可以寫成 None'
+
+        inv.write_text(json.dumps({'last_scan': SCAN}), encoding='utf-8')   # 恢復同一版
+        began2 = refresh_pdf_inventory.begin_round(base=str(base), inventory_path=str(inv))
+        refresh_pdf_inventory.record_result(False, reason='TimeoutError', base=str(base),
+                                            began_with=began2['consecutive_failures'],
+                                            inventory_path=str(inv))
+        got = step_results.read_carryover(step_results.INVENTORY, base=str(base))
+        assert got['consecutive_failures'] == 4, '同一份舊清單不算發布，連續要繼續累計'
+
+    def test_a_zombie_is_not_mistaken_for_a_round_still_scanning(self, tmp_path):
+        """🔴 major 2：`os.kill(pid, 0)` 對 zombie 也會成功。
+
+        掃描逾時死掉、父行程還沒 `wait()` 回收的那個空窗期，下一輪會以為它還在
+        掃而不計前一輪的失敗，然後用自己的 PID 蓋掉唯一那筆 pending——前一輪
+        之後就算被回收也補不回來。反覆發生時持續逾時可以一直不累計。
+        """
+        import subprocess
+        import time
+        child = subprocess.Popen([sys.executable, '-c', 'pass'])
+        try:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:                      # 等它變成 zombie
+                state = subprocess.run(['ps', '-o', 'state=', '-p', str(child.pid)],
+                                       capture_output=True, text=True).stdout.strip()
+                if state.upper().startswith('Z'):
+                    break
+                time.sleep(0.05)
+            else:
+                pytest.skip('這台機器上沒等到 zombie 狀態，無法驗這條')
+
+            # 先確認舊判準會判錯——它還「signal 得到」。
+            os.kill(child.pid, 0)
+            assert refresh_pdf_inventory._round_is_over(
+                {'pid': child.pid, 'pending': True}) is True, 'zombie 不是還在掃描'
+        finally:
+            child.wait(timeout=30)
+
+    def test_a_round_that_really_is_running_is_still_protected(self, tmp_path):
+        """對照組：真的還在跑的行程不可以被 zombie 判準誤殺（第三輪那條仍成立）。"""
+        import subprocess
+        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+        try:
+            assert refresh_pdf_inventory._round_is_over(
+                {'pid': child.pid, 'pending': True}) is False
+        finally:
+            child.kill()
+            child.wait(timeout=30)
+
+    def test_an_unknown_pid_is_treated_as_over(self, tmp_path):
+        """PID 不在紀錄裡（舊版寫的）沿用舊行為；明顯不存在的 PID 當它結束了。"""
+        assert refresh_pdf_inventory._round_is_over({'pending': True}) is True
+        assert refresh_pdf_inventory._round_is_over({'pending': True, 'pid': 0}) is True

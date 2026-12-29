@@ -510,7 +510,8 @@ INVENTORY_STALE_DAYS = 14
 #: 絕對判準不看日曆、只看產生端累加的失敗輪數，所以連假凍結不了它。
 #:
 #: 門檻取 2 不取 1：2026-12-24 那次是一次性的（12/28 就恢復、44,291 筆），
-#: 單輪就告警只會製造雜訊。成功一次由產生端歸零。
+#: 單輪就告警只會製造雜訊。產生端在**確認發布了不同版本**時才歸零（自稱成功
+#: 但版本沒動或讀不到時維持原值，詳見 refresh_pdf_inventory.record_result）。
 INVENTORY_FAIL_WARN = 2
 INVENTORY_FAIL_ERROR = 3
 
@@ -569,7 +570,7 @@ def check_pdf_inventory_freshness(inventory_path=None, sync_path=None, now=None,
     第三種形狀：**兩邊一起停**。相對判準的落差會跟著 `last_run` 凍結，於是
     2026-12-24 步驟 1.5 逾時之後，連假四輪健檢全是 `ok`。新判準不看日曆，只讀
     步驟 1.5 自己寫下的連續失敗輪數（`state/step_result_inventory.json`）：
-    連 2 輪 → warning、連 3 輪 → error，成功一次由產生端歸零。
+    連 2 輪 → warning、連 3 輪 → error，確認發布新版本時由產生端歸零。
     **計數由產生端寫、這裡只讀不數**——要消費端去數，就只能從日誌人話裡撈。
 
     計數只有在「它記的清單版本就是現在這一版」的時候才算證據（詳見

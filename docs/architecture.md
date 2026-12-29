@@ -889,7 +889,7 @@ adapter 連的是外部文件指定的網址，與 link_resolver 同屬不可信
 | `unsupported_sources.json` | 接不到的來源名單（permit → url／host／family／note／first_seen／last_seen，加上定期重測的 `probe_verdict`／`probed_at`／`probe_recovered_at`）。頂層帶 `baseline_since`（判定「近期新增」的基準，不可用每筆的 first_seen）與 `first_run`。**probe 欄位只在 URL 未變時保留** | 每次 sync 重建 | 否 |
 | `bundle_fetches.json` | bundle 來源（Dropbox zip）的抓取時間戳，7 天間隔。只在真的抓完才寫；read-modify-write 由模組級 `threading.Lock` 保護 + 唯一暫存檔名（**process 內保護，非 flock**） | adapter 抓取成功時 | 否 |
 | `step_result_sync.json` / `step_result_upload.json` | 步驟計數由**產生端**落檔（synced／uploaded／failed／skipped 等），shell 不再從 log 文字 grep 回推。讀不到時回 `None` 而**不是 0**——「未取得」與「量到 0」必須分得開（119 輪 total_synced 都靜默顯示 0 就是這樣來的）。帶 run 起始時間做跨輪邊界 | 每個步驟結束 | 否 |
-| `step_result_inventory.json` | 步驟 1.5（雲端硬碟清單）的成敗與**連續失敗輪數**（`consecutive_failures`，成功一次歸零）。數的是「`last_scan` 沒有前進的輪次」，並把當下的清單版本記在 `inventory_scan`：版本一動連續就歸零（掉帳自己癒合），健檢也只在版本相符時採信。進掃描前先寫一筆 `pending: True`，行程被看門狗 SIGKILL 時由下一輪開頭回頭認定成失敗。健檢的絕對判準讀它（連 2 輪 ⚠️、連 3 輪 ❌）——相對判準比的是 `last_scan` 與 `last_run`，兩邊一起停就凍結，連假期間抓不到持續失敗。摘要那行讀的是**本輪**那筆（帶跨輪邊界），健檢讀的是跨輪累計（刻意不帶邊界） | 每輪兩次：進掃描前一次（`pending`）、收尾一次；被看門狗殺掉就只剩前面那次 | 否 |
+| `step_result_inventory.json` | 步驟 1.5（雲端硬碟清單）的成敗與**連續失敗輪數**（`consecutive_failures`，**確認發布了不同版本才歸零**；自稱成功但版本沒動或讀不到時維持原值）。數的是「`last_scan` 沒有前進的輪次」，並把當下的清單版本記在 `inventory_scan`：版本一動連續就歸零（掉帳自己癒合），健檢也只在版本相符時採信。進掃描前先寫一筆 `pending: True`，行程被看門狗 SIGKILL 時由下一輪開頭回頭認定成失敗。健檢的絕對判準讀它（連 2 輪 ⚠️、連 3 輪 ❌）——相對判準比的是 `last_scan` 與 `last_run`，兩邊一起停就凍結，連假期間抓不到持續失敗。摘要那行讀的是**本輪**那筆（帶跨輪邊界），健檢讀的是跨輪累計（刻意不帶邊界） | 每輪兩次：進掃描前一次（`pending`）、收尾一次；被看門狗殺掉就只剩前面那次 | 否 |
 
 ### Weekly snapshots：local-only state（PR #45）
 

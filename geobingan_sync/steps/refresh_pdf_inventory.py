@@ -60,7 +60,14 @@ def published_scan(path: str = None):
     回傳三種值，**三種必須分得開**：
       * 字串      ＝ 目前發布中的版本
       * `None`    ＝ 清單檔不存在（還沒有任何版本）
-      * `UNKNOWN_SCAN` ＝ 讀得到檔但讀不出來（壞掉、權限、半寫入）
+      * `UNKNOWN_SCAN` ＝ 檔案在、但問不出版本（壞掉、權限、半寫入、
+        `last_scan` 缺值／`null`／空字串／不是字串）
+
+    🔴 2026-12-29 第四輪外部審查：原本寫 `.get('last_scan') or None`，於是
+    `{}`、`last_scan: null`、空字串全被壓成 `None`——那違反這裡自己的三態設計。
+    實測序列：原版本 S 已失敗 2 輪 → 清單暫時變成 `{}` → 本輪掃描失敗 → 清單
+    恢復成 S → 再失敗一次，兩次收尾的計數都是 1（期間根本沒有發布過新版本，
+    應該要累計）。非字串值也不可以直接當版本用。
 
     用版本比對而不是比兩個檔案的寫入時間先後：牆鐘會因校時、時區、不同行程而
     互相矛盾，而 `last_scan` 是**產生端寫的同一個值**，兩邊看到的是同一個事實。
@@ -73,9 +80,11 @@ def published_scan(path: str = None):
         return None
     try:
         with open(target, encoding='utf-8') as f:
-            return json.load(f).get('last_scan') or None
+            data = json.load(f)
     except Exception:                                               # noqa: BLE001
         return UNKNOWN_SCAN
+    scan = data.get('last_scan') if isinstance(data, dict) else None
+    return scan if isinstance(scan, str) and scan.strip() else UNKNOWN_SCAN
 
 
 def _round_is_over(prev: dict) -> bool:
@@ -89,6 +98,12 @@ def _round_is_over(prev: dict) -> bool:
 
     PID 不在紀錄裡（舊版寫的）就只能沿用舊行為——當它已經結束。重開機後 PID
     被別的程式重用時會誤判成「還在跑」而少算一輪，那是安全的方向（寧可晚亮）。
+
+    🔴 2026-12-29 第四輪外部審查：`os.kill(pid, 0)` 成功**不代表那個行程還活著**
+    ——已經退出、但父行程還沒 `wait()` 回收的 zombie 也會成功（以真實子行程重現）。
+    掃描逾時死掉卻還沒被回收時，下一輪會以為它還在掃，不計前一輪的失敗，然後用
+    自己的 PID 蓋掉唯一那筆 pending——前一輪之後就算被回收也補不回來了。所以這裡
+    還要再問一次行程狀態，`Z` 就是已經結束。
     """
     import os
     pid = prev.get('pid')
@@ -104,7 +119,25 @@ def _round_is_over(prev: dict) -> bool:
         return False                  # 還在，只是不是我們能訊號的
     except OSError:
         return True
-    return False
+    return _is_zombie(pid)
+
+
+def _is_zombie(pid: int) -> bool:
+    """那個 PID 是不是已經退出、只是還沒被父行程回收（zombie）。
+
+    macOS 沒有 /proc，所以問 `ps`。問不出來就回 False（當它還活著）——那是
+    安全的方向：寧可晚一輪認定，也不要把還在掃描的輪次判成失敗。
+    """
+    import subprocess
+    try:
+        out = subprocess.run(['ps', '-o', 'state=', '-p', str(pid)],
+                             capture_output=True, text=True, timeout=5)
+    except Exception:                                               # noqa: BLE001
+        return False
+    state = (out.stdout or '').strip()
+    if not state:
+        return True                   # ps 看不到它了＝已經結束
+    return state[0].upper() == 'Z'
 
 
 def begin_round(base: str = None, now=None, inventory_path: str = None) -> dict:
