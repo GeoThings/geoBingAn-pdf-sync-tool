@@ -155,8 +155,12 @@ class TestTheWrongDocumentIsSkipped:
 
         self._setup(monkeypatch, router,
                     [(self.FAQ, '問答集.pdf'), (DYN, '表單回復_1151202.pdf')])
-        _ps().download_pdf_list(max_attempts=3, dest=str(tmp_path / 'list.pdf'))
-        assert hits.count(self.FAQ) == 1, f'錯檔只該下載一次，實際 {hits.count(self.FAQ)} 次'
+        ps = _ps()
+        ps.download_pdf_list(max_attempts=3, dest=str(tmp_path / 'list.pdf'))
+        # r1 指出的斷言缺口：只數 FAQ 次數的話，「跳過真正的動態清單、直接採用靜態版」
+        # 也會通過。要斷言完整的請求序列。
+        assert hits == [self.FAQ, DYN], f'請求序列應為 [錯檔, 清單]，實際 {hits}'
+        assert ps.list_source == '動態'
 
     def test_it_falls_back_to_static_when_no_dynamic_candidate_is_the_list(
             self, monkeypatch, tmp_path):
@@ -182,3 +186,42 @@ class TestTheWrongDocumentIsSkipped:
             _ps().download_pdf_list(max_attempts=1, dest=str(dest))
         assert '建照清單' in str(e.value)
         assert not dest.exists(), '驗不過就不可以把檔案寫下去'
+
+    def test_a_document_that_only_cites_a_permit_is_skipped(self, monkeypatch, tmp_path):
+        """r1 major 2：有建照號但沒有對應網址的文件，不是可用清單。
+
+        修正前：驗證只看「找不找得到建照號」→ 這種文件通過、被寫下、直接 return，
+        下游解析出空 mapping，而後面真正的清單一個都不會被試到。
+        """
+        from pdf_fixtures import pdf_with_text
+        cites = pdf_with_text('問：案例 114建字第0040號 要怎麼申請？')
+        hits = []
+
+        def router(url):
+            hits.append(url)
+            return _FakeResp(content=cites if url == self.FAQ else GOOD_PDF)
+
+        self._setup(monkeypatch, router, [(self.FAQ, '問答集.pdf'), (DYN, '表單回復.pdf')])
+        dest = str(tmp_path / 'list.pdf')
+        assert _ps().download_pdf_list(max_attempts=1, dest=dest) == dest
+        assert open(dest, 'rb').read() == GOOD_PDF, '寫下去的必須是配得出網址的那一份'
+        assert hits == [self.FAQ, DYN]
+
+    def test_a_truncated_response_is_retried_not_abandoned(self, monkeypatch, tmp_path):
+        """r1 minor 3：讀不出來 ≠ 不是清單。
+
+        截斷的 HTTP 200 回應（以 %PDF 開頭、內容不全）下一次可能就完整了，所以要走
+        一般 retry；壓成「這個候選不是清單」的話，即使下一次拿得到完整清單也沒機會。
+        """
+        attempts = []
+
+        def router(url):
+            attempts.append(url)
+            # 第一次回截斷的 PDF，第二次回完整清單
+            return _FakeResp(content=GOOD_PDF[:300] if len(attempts) == 1 else GOOD_PDF)
+
+        self._setup(monkeypatch, router, [(DYN, '表單回復.pdf')])
+        dest = str(tmp_path / 'list.pdf')
+        assert _ps().download_pdf_list(max_attempts=3, dest=dest) == dest
+        assert open(dest, 'rb').read() == GOOD_PDF
+        assert attempts == [DYN, DYN], f'截斷的回應要重試同一個 URL，實際 {attempts}'
