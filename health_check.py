@@ -501,8 +501,70 @@ INVENTORY_LAG_DAYS = 3
 #: 這裡只降級成 warning，不要兩盞燈講同一件事。
 INVENTORY_STALE_DAYS = 14
 
+#: 步驟 1.5 自己數的「連續幾輪沒更新清單」門檻（`pdf-sync/Z-1228-1`）。
+#:
+#: 🔴 為什麼上面那條相對判準不夠：它拿 `last_scan` 跟同步的 `last_run` 相比，
+#: 所以**兩邊一起停的時候它就凍結**。2026-12-24 步驟 1.5 第一次逾時，連假期間
+#: `last_run` 不前進，實算 12/25、12/26、12/28、12/29 四輪健檢全是 `ok`——
+#: 相對判準抓的是「同步有跑、清單沒動」那個形狀，抓不到「兩個都沒動」。
+#: 絕對判準不看日曆、只看產生端累加的失敗輪數，所以連假凍結不了它。
+#:
+#: 門檻取 2 不取 1：2026-12-24 那次是一次性的（12/28 就恢復、44,291 筆），
+#: 單輪就告警只會製造雜訊。產生端在**確認發布了不同版本**時才歸零（自稱成功
+#: 但版本沒動或讀不到時維持原值，詳見 refresh_pdf_inventory.record_result）。
+INVENTORY_FAIL_WARN = 2
+INVENTORY_FAIL_ERROR = 3
 
-def check_pdf_inventory_freshness(inventory_path=None, sync_path=None, now=None):
+
+def _inventory_failure_streak(result_base=None, published_scan=None):
+    """讀步驟 1.5 自己寫下的連續失敗輪數。回 `(輪數, 最近原因, 不可用的理由)`。
+
+    **檔案不存在 → 不出聲**（輪數 0、理由 None）：步驟 1.5 第一次跑完之前它本來
+    就不存在，拿「檔案不在」當失敗，新機器、新分支一上線就會紅。真的「清單很舊」
+    有另外兩條判準在看（`last_scan` 本身就是證據），不必靠這一條兜底。
+    這條的殘留風險寫在 `check_pdf_inventory_freshness` 的 docstring 裡。
+
+    **檔案在、但讀不出計數 → 要說出來**：那是安全網自己壞了。這裡刻意不把它摺成
+    0——本專案為了「未取得被當成 0」已經流血三次（見 `step_results` 檔頭的 119 輪
+    synced=0、`drive_inventory` 的 `pdfs: null` → 「0 筆」綠燈、#125 review P1）。
+    **未取得 ≠ 0。**
+
+    🔴 **計數記的版本和現在的清單對不上 → 不是證據，而且不必出聲**
+    （2026-12-29 第二輪外部審查）：那代表清單在這筆帳之後又被成功發布過，連續
+    已經斷了，只是帳還沒補上——那是好消息，不是故障。這裡刻意用清單自己的
+    `last_scan` 做**版本比對**，不比兩個檔案的寫入時間先後：牆鐘會因校時、時區、
+    不同行程而互相矛盾（第一版就是這樣在正常收尾的空檔誤報「計數沒跟上」），
+    而 `last_scan` 兩邊看到的是產生端寫的同一個值。
+    舊版程式寫的結果檔沒有這個欄位，於是一律視為對不上——新判準在步驟 1.5 用
+    新版跑過一輪之前保持安靜，那正是升級時想要的行為。
+
+    🔴 **「版本未知」的計數不是證據，這裡刻意不採信**（2026-12-29 第七輪外部
+    審查）：我一度把這條放寬成「`scan_known` 為假時就採信計數」，理由是產生端
+    在問不出版本時照樣累計。**那個方向是錯的**——審查給出的序列是：沒有基準、
+    計數 2，接著那一輪**真的發布了新版本 S** 卻在收尾前被終止，健檢讀到的是一份
+    剛更新的清單，卻還報「連續 2 輪沒更新」。那種假告警比漏報更糟：訊息裡同時
+    印著「清單 2026-12-29 掃描」和「連續 2 輪沒更新」，**自相矛盾，讀的人會
+    從此不信這盞燈**。
+
+    放寬之後要付的代價其實是零：版本問不出來的那段期間，這支函式**自己解析清單
+    就會先回 error**（清單壞掉本來就是更該講的事），所以不會有告警真空；而產生端
+    下一輪讀得到版本時就重新建立基準，靜音最多一輪。
+    """
+    from geobingan_sync import step_results
+    path = step_results.path_for(step_results.INVENTORY, result_base)
+    if not os.path.exists(path):
+        return 0, None, None
+    data = step_results.read_carryover(step_results.INVENTORY, base=result_base)
+    fails = data.get('consecutive_failures') if isinstance(data, dict) else None
+    if not isinstance(fails, int) or isinstance(fails, bool) or fails < 0:
+        return 0, None, '結果檔讀不出連續失敗次數'
+    if data.get('inventory_scan') != published_scan:
+        return 0, None, None
+    return fails, (data.get('reason') or '原因未記錄'), None
+
+
+def check_pdf_inventory_freshness(inventory_path=None, sync_path=None, now=None,
+                                  result_base=None):
     """雲端硬碟 PDF 清單（`state/pdf_inventory.json`）有沒有跟著同步一起更新。
 
     這一項是 2026-12-14 那個缺口的**關門人**：清單是月度監測趨勢告警唯一的資料
@@ -515,6 +577,26 @@ def check_pdf_inventory_freshness(inventory_path=None, sync_path=None, now=None)
     `last_run` 相比，而不是只看絕對天數。要抓的形狀是「同步有在跑、清單卻沒
     更新」——那正是這次的樣子。只看絕對天數的話，過年連假那種整週沒跑的正常
     情形會誤報，而同步天天跑、清單天天不動這種真故障反而要等兩週才亮。
+
+    🔴 2026-12-29 補一條**絕對判準**（`pdf-sync/Z-1228-1`），因為上一段漏講了
+    第三種形狀：**兩邊一起停**。相對判準的落差會跟著 `last_run` 凍結，於是
+    2026-12-24 步驟 1.5 逾時之後，連假四輪健檢全是 `ok`。新判準不看日曆，只讀
+    步驟 1.5 自己寫下的連續失敗輪數（`state/step_result_inventory.json`）：
+    連 2 輪 → warning、連 3 輪 → error，確認發布新版本時由產生端歸零。
+    **計數由產生端寫、這裡只讀不數**——要消費端去數，就只能從日誌人話裡撈。
+
+    計數只有在「它記的清單版本就是現在這一版」的時候才算證據（詳見
+    `_inventory_failure_streak`）。
+
+    **已知的殘餘缺口**（2026-12-29 三輪外部審查後仍在，刻意不在這個 PR 處理）：
+    結果檔寫不出來時這一條會失準——從頭到尾沒建立過就一直安靜；已經存在但後續
+    每次都寫不進去，則會一直沿用那個舊計數。那種情況下清單若仍在更新就沒有
+    實害；若清單也停了，接手的是上面那條相對判準、14 天那條，以及每一輪執行
+    摘要裡的「清單: 未取得」。真正沒人看的只剩「連假 ＋ 結果寫不進去 ＋ 掃描
+    也壞掉」同時成立這個角落。另一個已知限制是**重疊執行**：兩輪同時跑時這份
+    帳可能互相覆寫（`last_scan` 當版本也證明不了「真的重掃過」）。
+
+    `result_base` 只給測試注入結果檔的位置用。
     """
     from datetime import datetime as _dt
     inventory_path = inventory_path or PDF_INVENTORY_FILE
@@ -565,9 +647,24 @@ def check_pdf_inventory_freshness(inventory_path=None, sync_path=None, now=None)
                 f'同步有在跑、清單卻落後 {lag_days:.0f} 天，'
                 f'月度監測趨勢正在拿舊資料算（未取得 ≠ 0）')
 
+    # 絕對判準。放在相對判準後面：相對判準講得出「落後幾天」這個更具體的形狀，
+    # 兩條都成立時先講它。但它凍結的時候（兩邊一起停），下面這條照樣會亮。
+    fails, fail_reason, counter_problem = _inventory_failure_streak(
+        result_base, published_scan=inv.get('last_scan'))
+    if fails >= INVENTORY_FAIL_ERROR:
+        return 'error', (f'{base}，步驟 1.5 已連續 {fails} 輪沒更新清單'
+                         f'（最近原因：{fail_reason}）'
+                         f'——月度監測趨勢正在拿舊資料算（未取得 ≠ 0）')
+    if fails >= INVENTORY_FAIL_WARN:
+        return 'warning', (f'{base}，步驟 1.5 已連續 {fails} 輪沒更新清單'
+                           f'（最近原因：{fail_reason}）')
+
     if age_days > INVENTORY_STALE_DAYS:
         return 'warning', (f'{base}，已 {age_days:.0f} 天沒更新'
                            f'——同步本身是否停擺見「同步狀態」那一項')
+    if counter_problem:
+        return 'warning', (f'{base}，但步驟 1.5 的{counter_problem}'
+                           f'——絕對判準這條現在是瞎的（未取得 ≠ 0）')
     return 'ok', f'{base}（{age_days:.1f} 天前）'
 
 

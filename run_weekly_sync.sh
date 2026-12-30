@@ -308,13 +308,20 @@ fi
 # slayer 12/13 追蹤）。把它掛在任何會被關掉的步驟底下，都會再發生一次。
 #
 # 不讓它擋住整輪：掃描失敗只出聲，不設錯誤旗標——報告本身已經進到雲端硬碟了，
-# 一次 Drive 抖動不該把整輪記成失敗。持續失敗由健檢的「清單庫存新鮮度」接手，
-# 那一項讀 inventory 的 last_scan，所以這個缺口不會再是無聲的。
+# 一次 Drive 抖動不該把整輪記成失敗。
+#
+# 🔴 2026-12-29 更正（pdf-sync/Z-1228-1）：這裡原本接著寫「持續失敗由健檢的
+# 『清單庫存新鮮度』接手，那一項讀 inventory 的 last_scan，所以這個缺口不會再是
+# 無聲的」——**連假期間那句是錯的**。那一項當時唯一的判準是相對的（last_scan 比
+# 同步的 last_run），兩邊一起停就凍結；2026-12-24 的逾時連過四輪健檢都還是綠燈。
+# 現在這一步會把成敗寫進 state/step_result_inventory.json（連續失敗次數由它累加），
+# 健檢多一條絕對判準（連 2 輪 ⚠️、連 3 輪 ❌），執行摘要也多一行「清單」。
 echo "" | tee -a "$LOG_FILE"
 echo "🗂️  步驟 1.5: 重新整理雲端硬碟 PDF 清單..." | tee -a "$LOG_FILE"
 echo "----------------------------------------" | tee -a "$LOG_FILE"
 if ! python3 -m geobingan_sync.steps.refresh_pdf_inventory --notify 2>&1 | tee -a "$LOG_FILE"; then
-    echo "⚠️  步驟 1.5 未完成：清單這輪沒有更新（月度趨勢改由健檢的新鮮度那一項盯）" \
+    echo "⚠️  步驟 1.5 未完成：清單這輪沒有更新（成敗已寫進 state/step_result_inventory.json；\
+健檢連 2 輪 ⚠️、連 3 輪 ❌，執行摘要的「清單」那行也會寫出來）" \
         | tee -a "$LOG_FILE"
 fi
 

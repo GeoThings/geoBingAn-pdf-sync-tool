@@ -20,6 +20,7 @@
   4. 趨勢檢查只有**一個**呼叫端。兩個呼叫端＝兩份進度，遲早有一份漏掉。
 """
 import json
+import ast
 import os
 import re
 import sys
@@ -93,6 +94,12 @@ class TestTheScannerCannotTouchV2:
         會覆寫 SHARED_DRIVE_ID），寫下去就把步驟 1.5 那份（全部啟用城市）蓋成單一
         城市的，而且這條路徑上沒有「0 筆不覆寫」那道保護。
         """
+        # 🔴 2026-12-29：原本是逐行比對字面 `save_pdf_inventory(`，只排除以 `#`
+        # 開頭的行。那分不出「程式碼」和「文字說明」——PR #131 在 docstring 裡
+        # 寫了一句「已沿著 scan_and_save() → save_pdf_inventory() 確認過」，這道網
+        # 就當成第二個寫入者而紅。改成用 AST 找**真正的呼叫節點**：不再誤判註解與
+        # docstring，而且比字面比對更嚴（`save_pdf_inventory (x)` 這種寫法字面網
+        # 也抓不到，AST 抓得到）。
         hits = []
         own = os.path.join('geobingan_sync', 'drive_inventory.py')
         for dirpath, _dirs, files in os.walk(os.path.join(ROOT, 'geobingan_sync')):
@@ -103,9 +110,15 @@ class TestTheScannerCannotTouchV2:
                 rel = os.path.relpath(path, ROOT)
                 if rel == own:
                     continue                      # 定義在這裡，不算呼叫
-                for i, line in enumerate(open(path, encoding='utf-8'), 1):
-                    if 'save_pdf_inventory(' in line and not line.lstrip().startswith('#'):
-                        hits.append(f'{rel}:{i}')
+                tree = ast.parse(open(path, encoding='utf-8').read(), filename=path)
+                for node in ast.walk(tree):
+                    if not isinstance(node, ast.Call):
+                        continue
+                    f = node.func
+                    called = (f.id if isinstance(f, ast.Name)
+                              else f.attr if isinstance(f, ast.Attribute) else None)
+                    if called == 'save_pdf_inventory':
+                        hits.append(f'{rel}:{node.lineno}')
         # 唯一的呼叫點在 drive_inventory.scan_and_save() 裡面（已排除），
         # 所以這裡應該一個都找不到。步驟 2 以前就是在這裡多寫一次。
         assert hits == [], f'inventory 不該有第二個寫入者：{hits}'
@@ -645,12 +658,19 @@ _FRESH_RUN_DRIVER = r'''
 import json, os, sys
 sys.path.insert(0, sys.argv[1])
 
-from geobingan_sync import drive_inventory
+from geobingan_sync import drive_inventory, step_results
 from geobingan_sync.steps import refresh_pdf_inventory
 from geobingan_sync.steps import weekly_snapshot
 
 # 不碰網路、不碰正式 state、不碰任何對外通道：Drive 服務、兩支列舉、趨勢檢查
 # 全部換成合成值，清單也寫到 argv[2] 給的暫存路徑。
+#
+# 🔴 2026-12-29：`step_results._BASE` 也要在這裡改。conftest 的 autouse fixture
+# 只管得到測試自己那個 process，而這支是**子行程**——它的 cwd 是 repo 根，
+# `./state` 就是正式目錄。步驟 1.5 開始寫 `step_result_inventory.json` 之後
+# （pdf-sync/Z-1228-1），上面那句「不碰正式 state」當場變成假的，是
+# `tests/conftest.py` 的全套快照對帳把它抓出來的。
+step_results._BASE = os.path.join(os.path.dirname(sys.argv[2]), 'step_results')
 drive_inventory.PDF_INVENTORY_FILE = sys.argv[2]
 drive_inventory.get_drive_service = lambda: object()
 drive_inventory.list_all_folders = lambda service, did: [{'id': 'f1', 'name': 'A-123'}]

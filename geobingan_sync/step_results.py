@@ -24,8 +24,10 @@ from datetime import datetime
 
 SYNC = 'sync'
 UPLOAD = 'upload'
+INVENTORY = 'inventory'
 _BASE = './state'
-_FILES = {SYNC: 'step_result_sync.json', UPLOAD: 'step_result_upload.json'}
+_FILES = {SYNC: 'step_result_sync.json', UPLOAD: 'step_result_upload.json',
+          INVENTORY: 'step_result_inventory.json'}
 
 
 def path_for(step: str, base: str = None) -> str:
@@ -47,6 +49,22 @@ def write(step: str, data: dict, now: datetime = None, base: str = None) -> str:
         json.dump(payload, f, ensure_ascii=False, indent=1)
     os.replace(tmp, p)
     return p
+
+
+def read_carryover(step: str, base: str = None):
+    """讀**跨輪**都算數的那一份，刻意不帶 `not_before`。
+
+    同一個結果檔有兩種讀法，兩種都對，但用錯方向就是靜默的錯：
+
+    - 「本輪量到多少」→ `read(..., not_before=本輪起點)`。上一輪的數字沿用
+      下來會變成「錯的數字看起來像對的」，所以過期就回 None（未取得）。
+    - 「連續失敗幾輪」→ 這一支。這種計數的全部意義就在於跨輪累加，拿本輪
+      邊界去濾它，每輪都會從 0 重新開始——燈就永遠不會亮。
+
+    會回 None 的只有「檔案不存在／壞掉」，呼叫端自己決定那要當成 0 還是
+    未取得（累加端當 0；判燈端不該靠它亮燈）。
+    """
+    return read(step, not_before=None, base=base)
 
 
 def _naive_local(dt: datetime):

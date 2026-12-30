@@ -55,6 +55,37 @@ def _retry_on_edeadlk(operation: Callable[[], T], *, retries: int = 5, delay: fl
     raise last_exc
 
 
+#: `end_run(inventory=...)` 沒傳與傳 None 是兩件不同的事，所以要哨兵值：
+#: 傳 None＝「步驟 1.5 這輪沒寫下結果」，沒傳＝「呼叫端根本沒接這條線」。
+#: 摺成同一種就等於把「沒接線」偽裝成「步驟沒回報」——同一頁的老毛病
+#: （未取得 ≠ 0）往上一層的版本。兩種都照印，摘要不會因此少一行。
+_INVENTORY_NOT_GIVEN = object()
+
+
+def format_inventory_line(inventory=_INVENTORY_NOT_GIVEN) -> str:
+    """執行摘要裡「清單」那一行（`pdf-sync/Z-1228-1`）。
+
+    為什麼摘要要有這一行：2026-12-24 步驟 1.5 逾時那輪，摘要照樣只印
+    「狀態: ✅ 成功」——1.5 刻意不拖垮整輪（PR #130），於是它的成敗在摘要裡
+    **沒有任何欄位**，要翻日誌第 1026 行才看得到。降級設計沒有錯，錯的是
+    降級之後摘要跟著失聲。
+    """
+    if inventory is _INVENTORY_NOT_GIVEN:
+        return '清單: 未取得（呼叫端沒有提供步驟 1.5 的結果）'
+    if not isinstance(inventory, dict):
+        # 兩種成因都會落到這裡：步驟 1.5 沒寫，或讀取端沒拿到本輪起點
+        # （`SYNC_RUN_STARTED` 缺值時一律視為未取得）。分不出來就不要挑一個講死
+        # ——猜錯會讓看摘要的人去查錯的地方。另一個成因在上面幾行會自己出聲。
+        return '清單: 未取得（步驟 1.5 這輪沒有寫下結果，或本輪起點不明）'
+    if inventory.get('ok'):
+        count = inventory.get('count')
+        return f'清單: ✅ {count:,} 筆' if isinstance(count, int) else '清單: ✅ 已更新（筆數未取得）'
+    reason = inventory.get('reason') or '原因未記錄'
+    fails = inventory.get('consecutive_failures')
+    streak = f'，連續 {fails} 輪' if isinstance(fails, int) and fails > 1 else ''
+    return f'清單: ❌ 未更新（{reason}）{streak}'
+
+
 class SyncStatus:
     """同步狀態追蹤器"""
 
@@ -130,7 +161,8 @@ class SyncStatus:
                 uploaded_pdfs: Optional[int] = 0,
                 failed_uploads: Optional[int] = 0,
                 error_message: Optional[str] = None,
-                duration_seconds: Optional[int] = None):
+                duration_seconds: Optional[int] = None,
+                inventory=_INVENTORY_NOT_GIVEN):
         """
         標記執行結束並記錄結果
 
@@ -141,6 +173,8 @@ class SyncStatus:
             failed_uploads: 上傳失敗的數量
             error_message: 錯誤訊息（如果失敗）
             duration_seconds: 執行秒數（可由 shell 傳入，否則從檔案計算）
+            inventory: 步驟 1.5（雲端硬碟清單）本輪的結果 dict；None＝步驟沒寫下
+                結果。只進摘要那一行，不進 stats——它不是整輪的成敗
         """
         end_time = datetime.now()
 
@@ -221,6 +255,7 @@ class SyncStatus:
         print(f"同步 PDF: {_n(synced_pdfs)}")
         print(f"上傳 PDF: {_n(uploaded_pdfs)}")
         print(f"上傳失敗: {_n(failed_uploads)}")
+        print(format_inventory_line(inventory))
         if unavailable:
             print(f"⚠️ 以下計數本輪未取得（結果檔缺失或非本輪）: {'、'.join(unavailable)}")
         print(f"執行時間: {duration_minutes:.1f} 分鐘")
