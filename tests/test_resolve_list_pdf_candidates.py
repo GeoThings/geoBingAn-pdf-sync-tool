@@ -281,23 +281,62 @@ class TestTheSecondReviewRoundFindings:
         pages = ['114建字第0040號'] + ['（中間沒有東西）'] * 5 + ['https://drive.google.com/a']
         assert classify_pdf_candidate(pdf_with_text(*pages)) == CANDIDATE_IS_LIST
 
-    def test_the_cost_stays_linear_in_the_document(self, monkeypatch):
-        """r2 minor：每頁都重 join 全部已讀文字 → O(L × P²)，錯候選會佔住整輪。
+    def test_the_pairing_runs_once_on_the_whole_document(self, monkeypatch):
+        """r3 之後的不變式：配對只跑一次、輸入就是整份文件。
 
-        判準用「丟進配對函式的字數」而不是耗時（耗時斷言會不穩）。真正的不變式是
-        **單次呼叫最多只看到「一頁＋接續尾巴」**；累積式實作的單次呼叫會長到整份
-        文件那麼大。
+        逐頁提前接受配對（r1–r3 的做法）會呼叫 P 次，而且拿「尚未定界的最後一段」
+        判斷——那正是 r3 反例的成因。改成整份讀完再配一次之後，連逐頁重掃的平方
+        成本也一併沒有了。
         """
         pages = [f'第{i}頁' + '沒有任何建照號碼的內文。' * 16 for i in range(30)]
-        total_chars = sum(len(s) for s in pages)
-        longest = max(len(s) for s in pages)
         seen = []
         real = sp.pair_permits_with_urls
         monkeypatch.setattr(sp, 'pair_permits_with_urls',
                             lambda s: (seen.append(len(s)), real(s))[1])
         assert classify_pdf_candidate(pdf_with_text(*pages)) == CANDIDATE_NOT_LIST
-        assert max(seen) <= longest + sp._CARRY_OVER_CHARS, (
-            f'單次呼叫最多應為「一頁（{longest}）＋尾巴（{sp._CARRY_OVER_CHARS}）」，'
-            f'實際最大 {max(seen)}——看起來是整份累積')
-        assert sum(seen) < 2 * total_chars, (
-            f'丟進配對的總字數 {sum(seen)} 應為線性（文件共 {total_chars} 字）')
+        assert len(seen) == 1, f'配對應只跑一次，實際 {len(seen)} 次（看起來是逐頁判斷）'
+
+
+class TestTheThirdReviewRoundFindings:
+    """r3 major：逐頁提前接受配對，會在「尚未定界的最後一段」上判斷。"""
+
+    def test_a_url_that_the_next_page_turns_into_a_permit(self, tmp_path):
+        """第 1 頁配得出來的那組，可能在讀到第 2 頁之後就不成立了。
+
+        修正前：讀完第 1 頁配出 `114建字第0040號 → https://114` → 判成清單、寫下、
+        直接 return。整份接起來後，第二個建照號的比對從那段網址裡面開始，第一筆的
+        領地只剩 `https://`，解析回空 mapping——而後面的候選已經沒機會了。
+        """
+        pdf = pdf_with_text('114建字第0040號https://114', '建字第0041號')
+        assert classify_pdf_candidate(pdf) == CANDIDATE_NOT_LIST
+        assert _parse(pdf, tmp_path) == {}, '解析端在這個輸入上本來就配不出東西'
+
+    def test_the_download_moves_on_to_the_next_candidate(self, monkeypatch, tmp_path):
+        """同一個輸入在下載端必須繼續試下一個候選，而不是採用它。"""
+        import geobingan_sync.steps.sync_permits as m
+        trap = pdf_with_text('114建字第0040號https://114', '建字第0041號')
+        good = PERMIT_LIST_PDF
+        hits = []
+
+        class _Resp:
+            def __init__(self, content):
+                self.content = content
+
+            def raise_for_status(self):
+                pass
+
+        def _get(url, **k):
+            hits.append(url)
+            return _Resp(trap if url == 'http://trap' else good)
+
+        monkeypatch.setattr(m, 'resolve_list_pdf_candidates',
+                            lambda page, **k: [('http://trap', '陷阱.pdf'),
+                                               ('http://real', '表單回復.pdf')])
+        monkeypatch.setattr(m.requests, 'get', _get)
+        monkeypatch.setattr(m.time, 'sleep', lambda *a, **k: None)
+        ps = m.PermitSync(city={'name': '測試', 'list_page_url': 'http://page',
+                                'pdf_list_url': 'http://static'})
+        dest = str(tmp_path / 'list.pdf')
+        assert ps.download_pdf_list(max_attempts=1, dest=dest) == dest
+        assert open(dest, 'rb').read() == good
+        assert hits == ['http://trap', 'http://real']
