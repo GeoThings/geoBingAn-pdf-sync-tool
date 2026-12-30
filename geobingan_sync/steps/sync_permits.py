@@ -105,15 +105,130 @@ from geobingan_sync.config import escape_drive_query as _escape_drive_query
 from geobingan_sync.permit_utils import normalize_permit as _normalize_permit
 
 
-def resolve_list_pdf_url(page_url: str, timeout: int = 30):
-    """從建管處「建築工地監測數據雲端資料庫清單」發布頁動態解析當前清單 PDF 連結。
+#: 清單檔名的樣式（民國日期，如 `表單回復_1151202.pdf`）。只拿來**排序**候選，
+#: 不拿來否決：政府哪天改名，排序失去提示，但內容驗證那關仍然擋得住。
+_LIST_NAME_HINT = re.compile(r'表單回復')
 
-    頁面以 `Download.ashx?u=<base64 檔案路徑>&n=<base64 檔名>` 連結提供清單；政府
-    改版時會換成新 relfile 路徑（檔名常帶民國日期，如 表單回復_1150902.pdf），所以
-    寫死 pdf_list_url 會一直抓到舊版。此處抓頁面、取出該 PDF 下載連結。
 
-    回傳 (absolute_url, filename) 或 None（任何失敗都回 None，由呼叫端 fallback
-    到設定的靜態 pdf_list_url，確保 nightly 不會因頁面改版而中斷）。
+#: 建案「領地」內的網址。字元集用 RFC 3986 的允許字元（含 `:`）；上游已把所有空白
+#: 移除，所以邊界靠中文字自然截斷。少了 `:` 的話 SharePoint 的 `/:f:/g/...` 會在第一個
+#: 冒號就被切斷。舊版只抓 drive.google.com 開頭，實測 439 案中有 71 案因此被丟掉。
+_URL_IN_CHUNK = re.compile(r"(https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+)")
+
+
+def pair_permits_with_urls(all_text: str):
+    """PDF 文字 →（`{建照號: 網址}`、清單裡出現過的建照號、無連結筆數）。
+
+    🔴 **解析與下載端的內容驗證共用這一份。** 2026-12-30 抓錯文件的第一版修正只共用
+    了建照號正則，驗證仍直接比對 `extract_text()` 的原始輸出——但解析這邊會先把所有
+    空白清掉（網址常被 PDF 斷行），於是 `114 建字第 0040 號` 這種抽取結果會變成
+    「驗證不過、其實解析得出來」：驗證比解析嚴，**真清單反而被跳過**，退回可能過期的
+    靜態清單或整輪失敗。
+
+    而且「找得到建照號」本來就不是對的問題。解析器要的是**配對**；一份只在內文引用
+    某個建照號、卻沒有對應網址的文件（例如問答集舉例）會驗證通過、被寫下、直接
+    return，下游再解析出空的 mapping，而後面真正的清單一個都不會被試到。
+
+    所以兩邊問同一個問題：「這份文件配得出建照號→網址嗎」。
+    """
+    clean_text = re.sub(r'\s+', '', all_text)      # 連空白一起清掉＝接合斷行的網址
+    permit_matches = list(PERMIT_PATTERN.finditer(clean_text))
+    if not permit_matches:
+        return {}, [], 0
+
+    permits = sorted({_normalize_permit(m.group(1)) or m.group(1)
+                      for m in permit_matches})
+    mapping, missed = {}, 0
+    for i, current_match in enumerate(permit_matches):
+        permit_no = current_match.group(1)
+        # 領地：從這個建照號結束，到下一個建照號開始（最後一個就到字串結尾）
+        start_pos = current_match.end()
+        end_pos = (permit_matches[i + 1].start() if i < len(permit_matches) - 1
+                   else len(clean_text))
+        url_match = _URL_IN_CHUNK.search(clean_text[start_pos:end_pos])
+        if url_match:
+            mapping[_normalize_permit(permit_no) or permit_no] = url_match.group(1)
+        else:
+            missed += 1
+    return mapping, permits, missed
+
+
+#: `classify_pdf_candidate()` 的三種判定。為什麼要三態而不是 True/False：讀不出來
+#: 跟「讀完了、確定不是清單」要分開。前者（截斷的回應、壞掉的 PDF）重試下一次可能
+#: 就好了；後者重試幾次都是同一份檔，只是白等。兩者壓成 False 的話，暫時性的壞回應
+#: 會被當成「這個候選不是清單」直接放棄，而且日誌分不出是抓錯檔還是檔案壞掉。
+CANDIDATE_IS_LIST = 'list'
+CANDIDATE_NOT_LIST = 'not_list'
+CANDIDATE_UNREADABLE = 'unreadable'
+
+
+def classify_pdf_candidate(content: bytes) -> str:
+    """這份 PDF 是可用的建照清單嗎——**做跟 `parse_pdf_list()` 完全一樣的事**再問。
+
+    回 `CANDIDATE_IS_LIST`（配得出至少一組建照號→網址）、`CANDIDATE_NOT_LIST`
+    （整份讀完、沒有任何配對）或 `CANDIDATE_UNREADABLE`（讀不開，或有頁面抽取
+    失敗而仍沒配到——無法判定，該重試）。
+
+    🔴 **逐頁前處理與配對都必須與 `parse_pdf_list()` 相同**，否則「驗證通過但解析
+    回空」會讓錯檔被採用、後面的候選全部失去機會——那正是這次要修的失敗。外部審查
+    三輪各抓到一層不一致：
+
+    - r1：沒做空白正規化（解析端會清掉所有空白以接合斷行的網址）；只驗「有建照號」
+      而不是「配得出網址」。
+    - r2：沒套 `strip_page_footer()`，頁碼被黏進內容。
+    - r3：**逐頁提前接受配對**。拿「尚未定界的最後一段」判斷是不安全的：第 1 頁
+      `114建字第0040號https://114`、第 2 頁 `建字第0041號`，讀完第 1 頁會配出
+      `→ https://114` 判成清單；整份接起來後第二個建照號的比對從那段網址裡面開始，
+      第一筆的領地只剩 `https://`，解析回空 mapping。
+
+    所以不做提前接受：整份讀完、跑同一次配對。實測（2026-12-30，本機）這只多花
+    0.28 秒——真清單 39 頁 0.30 秒（提前接受是 0.02 秒），而問答集 193 頁／43 MB
+    兩種做法都是 13.4 秒（判定「不是清單」本來就得整份讀完）。拿 0.28 秒換「判準
+    與解析端完全相同」是划算的；順帶也沒有了逐頁重掃的平方成本。
+    """
+    try:
+        reader = pypdf.PdfReader(io.BytesIO(content))
+        pages = list(reader.pages)
+    except Exception:                                           # noqa: BLE001
+        return CANDIDATE_UNREADABLE          # 連 PDF 都讀不開 → 可能是截斷的回應
+    total = len(pages)
+    parts, extract_failed = [], False
+    for i, page in enumerate(pages, 1):
+        try:
+            text = page.extract_text() or ''
+        except Exception:                                       # noqa: BLE001
+            extract_failed = True             # 單頁失敗不代表整份不是清單
+            text = ''                         # 解析端這時也是接空字串，頁碼不會位移
+        parts.append(strip_page_footer(text, i, total))
+    mapping, _, _ = pair_permits_with_urls(''.join(parts))
+    if mapping:
+        return CANDIDATE_IS_LIST
+    # 有頁面抽不出來又沒配到任何東西 → 不能斷言「確定不是清單」
+    return CANDIDATE_UNREADABLE if extract_failed else CANDIDATE_NOT_LIST
+
+
+class _NotThePermitList(Exception):
+    """下載到的是 PDF，但內容不是建照清單——換下一個候選，不要重試同一個。"""
+
+
+def resolve_list_pdf_candidates(page_url: str, timeout: int = 30):
+    """從建管處發布頁解析出**所有**清單 PDF 候選，依「像不像清單」排序。
+
+    頁面以 `Download.ashx?u=<base64 檔案路徑>&n=<base64 檔名>` 連結提供附件；政府
+    改版時會換成新 relfile 路徑（檔名常帶民國日期，如 表單回復_1151202.pdf），所以
+    寫死 pdf_list_url 會一直抓到舊版。
+
+    🔴 **2026-12-30 事故**：原本這支叫 `resolve_list_pdf_url()`，回的是「頁面上第一個
+    `.pdf` 連結」。那天發布頁多掛了一份「臺北市老舊公寓增設電梯問答集」（掃描版、
+    193 頁、43 MB），它佔了第 1、2、4 個連結，**真正的清單排在第 3 個、內容動都沒動**
+    ——於是那輪下載到問答集、177 頁抽不到文字、0 筆建照號，台北市同步整個停擺。
+    「頁面上第一個 PDF」從來就不是「清單」的辨識依據，只是當時剛好成立。
+
+    現在回的是**候選清單**（依序嘗試），並把重複的連結去掉（那天問答集就重複了 3 次，
+    不去重的話會把同一份錯檔下載三遍、每次都吃 43 MB 和一次驗證）。
+
+    回傳 `[(absolute_url, filename), ...]`，任何失敗回 `[]`（由呼叫端 fallback 到
+    設定的靜態 pdf_list_url，確保 nightly 不會因頁面改版而中斷）。
     """
     import base64
     import urllib.parse
@@ -124,7 +239,7 @@ def resolve_list_pdf_url(page_url: str, timeout: int = 30):
                                 timeout=timeout, verify=False)
         resp.raise_for_status()
         html = resp.text
-        # 取頁面上所有 Download.ashx 連結，挑檔名/路徑為 PDF 的第一個
+        found, seen = [], set()
         for raw in re.findall(r'href="([^"]*Download\.ashx\?[^"]*)"', html):
             href = raw.replace('&amp;', '&')
             fname = ''
@@ -134,15 +249,24 @@ def resolve_list_pdf_url(page_url: str, timeout: int = 30):
                     fname = base64.b64decode(urllib.parse.unquote(m.group(1)) + '==').decode('utf-8', 'ignore')
                 except Exception:
                     fname = ''
-            if fname.lower().endswith('.pdf') or '.pdf' in href.lower():
-                return urllib.parse.urljoin(page_url, href), fname
-        return None
+            if not (fname.lower().endswith('.pdf') or '.pdf' in href.lower()):
+                continue
+            url = urllib.parse.urljoin(page_url, href)
+            if url in seen:
+                continue
+            seen.add(url)
+            found.append((url, fname))
+        # 檔名像清單的排前面；同一組維持頁面原本的順序（sorted 是穩定排序）
+        return sorted(found, key=lambda c: 0 if _LIST_NAME_HINT.search(c[1]) else 1)
     except Exception:
-        return None
+        return []
 
 
-# 頁尾殘留特徵：網址結尾是「數字/數字」。只用來出聲提醒，不用來修剪——
-# 真實網址結尾也可能長得像 `/12/30`，靠樣式猜會誤傷。
+#: 建照號碼的樣式。**解析與驗證必須用同一個**：2026-12-30 抓錯文件那次之所以
+#: 只能靠「解析出 0 筆」事後才發現，就是因為下載端完全沒有任何內容判準；補上
+#: 驗證時若兩邊各寫一份正則，哪天改了一邊就會出現「驗證過但解析不出來」。
+PERMIT_PATTERN = re.compile(r'(\d{2,3}建字第\d{3,5}號)')
+
 _PAGE_FOOTER_LEAK = re.compile(r'\d{1,3}/\d{1,3}$')
 
 
@@ -350,11 +474,12 @@ class PermitSync:
         # 所以每個候選各自 retry，耗盡後換下一個，而非卡死在動態 URL。
         candidates = []
         if self.list_page_url:
-            resolved = resolve_list_pdf_url(self.list_page_url)
+            resolved = resolve_list_pdf_candidates(self.list_page_url)
             if resolved:
-                dyn_url, fname = resolved
-                print(f"🔗 動態解析到最新清單：{fname or dyn_url}")
-                candidates.append(('動態', dyn_url, fname or dyn_url.rsplit('/', 1)[-1]))
+                names = '、'.join(f or u.rsplit('/', 1)[-1] for u, f in resolved)
+                print(f"🔗 發布頁上的 PDF 候選（依序嘗試）：{names}")
+                for dyn_url, fname in resolved:
+                    candidates.append(('動態', dyn_url, fname or dyn_url.rsplit('/', 1)[-1]))
             else:
                 print("⚠️  發布頁動態解析失敗，改用靜態 pdf_list_url（可能非最新版）")
         if self.pdf_list_url and self.pdf_list_url not in [u for _, u, _ in candidates]:
@@ -375,23 +500,46 @@ class PermitSync:
                     response.raise_for_status()
                     if not response.content[:5].startswith(b'%PDF'):
                         raise ValueError(f'回應非 PDF（前 16 bytes: {response.content[:16]!r}）')
+                    # 🔴 2026-12-30：是 PDF **不代表是清單**。那天下載到的是同一個
+                    # 發布頁上的「增設電梯問答集」，`%PDF` 這關照樣過，一路到解析
+                    # 才發現 0 筆建照號——而那時已經來不及，整輪同步停擺。內容驗證
+                    # 要放在「採用這個候選」之前。
+                    verdict = classify_pdf_candidate(response.content)
+                    if verdict == CANDIDATE_NOT_LIST:
+                        raise _NotThePermitList(
+                            f'整份讀完都配不出任何「建照號→網址」'
+                            f'（{len(response.content)} bytes）——這不是建照清單')
+                    if verdict == CANDIDATE_UNREADABLE:
+                        # 讀不出來不等於不是清單：可能是截斷的回應或壞掉的 PDF，
+                        # 走一般 retry（下一次可能就完整了），不要當成候選不對。
+                        raise ValueError(
+                            f'PDF 讀不開或有頁面抽取失敗，無法判定是不是建照清單'
+                            f'（{len(response.content)} bytes）')
                     with open(pdf_path, 'wb') as f:
                         f.write(response.content)
                     print(f"✅ 列表已下載（{label}）: {len(response.content)} bytes")
                     self.list_source, self.list_label = label, display
                     return pdf_path
+                except _NotThePermitList as e:
+                    # 內容不對不是 transient：同一個 URL 重試幾次都會拿到同一份檔，
+                    # 重試只是白等。直接換下一個候選。
+                    last_err = e
+                    print(f"⚠️  {display}：{e}，改試下一個候選…")
+                    break
                 except Exception as e:
                     last_err = e
                     if attempt < max_attempts:
                         wait = 5 * attempt
                         print(f"⚠️  下載失敗（{label} 第 {attempt}/{max_attempts} 次）: {e}；{wait}s 後重試")
                         time.sleep(wait)
-            print(f"⚠️  {label} URL 重試耗盡，改試下一個候選…")
+            else:
+                print(f"⚠️  {label} URL 重試耗盡（{display}），改試下一個候選…")
         # 原本是 sys.exit(1)。SystemExit 繼承 BaseException，run() 的
         # `except Exception` 接不到 → _run_error 留 None，健康檢查只能說
         # 「原因未記錄」；城市迴圈的 except Exception 也接不到，後續城市直接中止。
         # 改拋具體例外，讓兩層都接得到（review #112 P2）。
-        raise RuntimeError(f'下載建案列表失敗（所有候選皆失敗）: {last_err}')
+        raise RuntimeError(f'下載建案列表失敗（{len(candidates)} 個候選都不是可用的建照清單）'
+                           f': {last_err}')
     
     def parse_pdf_list(self, pdf_path: str) -> Dict[str, str]:
         print("\n📖 解析 PDF 列表 (智慧分塊演算法)...")
@@ -429,61 +577,12 @@ class PermitSync:
             else:
                 self.list_parse_detail = ''
 
-        # 移除空白，接合斷行（網址常被 PDF 斷行，所以連空白一起清掉）
-        clean_text = re.sub(r'\s+', '', all_text)
-        permit_mapping = {}
-
-        # 步驟 1: 找出所有「建照號碼」的位置 (插旗)
-        # 使用 iterator 記錄每一個 match 的 start/end 位置
-        permit_matches = list(re.finditer(r'(\d{2,3}建字第\d{3,5}號)', clean_text))
-        
-        if not permit_matches:
+        permit_mapping, permits, count_missed = pair_permits_with_urls(all_text)
+        if not permits:
             print("❌ 錯誤: 未找到任何建照號碼，請檢查 PDF 內容")
             return {}
-
-        count_found = 0
-        count_missed = 0
         # 與 permit_mapping 用同一套正規化，兩邊的集合才可比較
-        self.permits_in_list = sorted({_normalize_permit(m.group(1)) or m.group(1)
-                                       for m in permit_matches})
-
-        # 步驟 2: 遍歷每個建案，搜尋它「領地」內的網址
-        for i in range(len(permit_matches)):
-            current_match = permit_matches[i]
-            permit_no = current_match.group(1)
-            
-            # 定義搜尋範圍 (Chunking)
-            # 起點：當前建号的结束位置
-            start_pos = current_match.end()
-            
-            # 終點：下一個建号的開始位置 (如果是最後一個，則搜到字串結尾)
-            if i < len(permit_matches) - 1:
-                end_pos = permit_matches[i+1].start()
-            else:
-                end_pos = len(clean_text)
-            
-            # 提取這段區域的文字
-            chunk_text = clean_text[start_pos:end_pos]
-            
-            # 步驟 3: 在區域內搜尋**任何** http(s) 連結
-            #
-            # 舊版只抓 `https://drive.google.com` 開頭，於是 Google Sites／SharePoint／
-            # gofile／Dropbox／Synology 等 20 幾種空間在這一步就被當成「無連結」丟掉
-            # （實測 439 案中 71 案）。PR #95 的 link_resolver 因此收不到料——只拿到 2 個
-            # 候選而不是 73 個，等於白做。抓進來、交給下游判斷能不能用才對。
-            #
-            # 字元集用 RFC 3986 的允許字元（含 `:`）。上面已把所有空白移除，所以邊界
-            # 靠中文字自然截斷；少了 `:` 的話 SharePoint 的 `/:f:/g/...` 會在第一個冒號
-            # 就被切斷。
-            url_match = re.search(r"(https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+)", chunk_text)
-
-            if url_match:
-                url = url_match.group(1)
-                normalized = _normalize_permit(permit_no) or permit_no
-                permit_mapping[normalized] = url
-                count_found += 1
-            else:
-                count_missed += 1
+        self.permits_in_list = permits
 
         # 回歸偵測：頁碼格式若哪天變了（例如改成「第 1 頁，共 37 頁」），
         # strip_page_footer 會靜靜地失效，網址又開始被汙染而沒人知道。
