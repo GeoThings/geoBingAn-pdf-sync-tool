@@ -162,12 +162,42 @@ CANDIDATE_NOT_LIST = 'not_list'
 CANDIDATE_UNREADABLE = 'unreadable'
 
 
+#: 跨頁接續時要保留的尾巴長度（沒有建照號時）。建照號最長 12 字
+#: （`114建字第0040號`），留 64 字足以涵蓋被頁界切斷的號碼。
+_CARRY_OVER_CHARS = 64
+
+
+def _carry_over(buf: str) -> str:
+    """這一頁沒配到時，要接到下一頁前面的尾巴。
+
+    為什麼不是整份累積：每頁都重新 join 全部已讀文字的話，P 頁各 L 字就是
+    O(L × P²)——一個錯的候選會長時間佔住整輪，真清單與靜態 fallback 都開不了工
+    （外部審查 r2 minor）。配對只看「建照號到下一個建照號之間」，所以只需要帶著
+    最後一個建照號之後的文字（它的網址可能在下一頁）；連一個建照號都還沒出現時，
+    帶少量結尾字元就夠——那只是為了接回被頁界切斷的號碼。
+    """
+    clean = re.sub(r'\s+', '', buf)
+    last = None
+    for m in PERMIT_PATTERN.finditer(clean):
+        last = m
+    return clean[last.start():] if last is not None else clean[-_CARRY_OVER_CHARS:]
+
+
 def classify_pdf_candidate(content: bytes) -> str:
     """這份 PDF 是可用的建照清單嗎——用下游真正的配對邏輯問。
 
     回 `CANDIDATE_IS_LIST`（配得出至少一組建照號→網址）、`CANDIDATE_NOT_LIST`
     （整份讀完、沒有任何配對）或 `CANDIDATE_UNREADABLE`（讀不開，或有頁面抽取
     失敗而仍沒配到——無法判定，該重試）。
+
+    🔴 **逐頁前處理必須與 `parse_pdf_list()` 完全相同**，包含 `strip_page_footer()`。
+    外部審查 r2 指出少了這一步時兩個方向都會錯：
+    - 第 1 頁 `114建字第` ＋頁尾 `1 / 2`、第 2 頁 `0040號https://…`：解析端剪掉頁尾
+      後配得出來，驗證端卻得到 `114建字第1/20040號`，判成「不是清單」→ 真清單被
+      直接跳過、不重試，可能改用過期的靜態清單。
+    - 單頁 `114建字第0040號https://` ＋頁尾 `1 / 1`：驗證端把頁碼當成網址內容、配出
+      `https://1/1` 判成清單，解析端剪掉頁尾後只剩 `https://`，回空 mapping——而這時
+      已經 return，後面的候選全部失去機會。
 
     **配到第一組就停**，所以對的候選幾乎不花時間。實測（2026-12-30，本機）：真清單
     39 頁、第一個建照號就在第 1 頁 → 0.1 秒；問答集 193 頁整份掃完 → 14 秒。沒有設
@@ -179,18 +209,20 @@ def classify_pdf_candidate(content: bytes) -> str:
         pages = list(reader.pages)
     except Exception:                                           # noqa: BLE001
         return CANDIDATE_UNREADABLE          # 連 PDF 都讀不開 → 可能是截斷的回應
-    texts, extract_failed = [], False
-    for page in pages:
+    total = len(pages)
+    tail, extract_failed = '', False
+    for i, page in enumerate(pages, 1):
         try:
-            texts.append(page.extract_text() or '')
+            text = page.extract_text() or ''
         except Exception:                                       # noqa: BLE001
             extract_failed = True             # 單頁失敗不代表整份不是清單
             continue
-        # 網址常被 PDF 斷行、建照號與網址也可能跨頁，所以用「累積到目前為止」的
-        # 文字去配對，而不是逐頁各自配對
-        mapping, _, _ = pair_permits_with_urls('\n'.join(texts))
+        # 與 parse_pdf_list() 同一套：先剪頁尾，再交給共用的配對函式
+        buf = tail + strip_page_footer(text, i, total)
+        mapping, _, _ = pair_permits_with_urls(buf)
         if mapping:
             return CANDIDATE_IS_LIST
+        tail = _carry_over(buf)
     # 有頁面抽不出來又沒配到任何東西 → 不能斷言「確定不是清單」
     return CANDIDATE_UNREADABLE if extract_failed else CANDIDATE_NOT_LIST
 

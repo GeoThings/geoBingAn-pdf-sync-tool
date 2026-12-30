@@ -10,6 +10,8 @@
 才採用（唯一靠得住的判準）。檔名那道失效時（政府改名）內容那道仍然擋得住。
 """
 import base64
+import contextlib
+import io
 import os
 import sys
 
@@ -162,15 +164,25 @@ class TestTheContentCheck:
         assert classify_pdf_candidate(
             pdf_with_text('案例：114建字第0040號')) == CANDIDATE_NOT_LIST
 
-    def test_the_validator_and_the_parser_answer_the_same_question(self):
-        """判定為清單 ⇔ 配對函式真的配得出東西（同一支函式，不會漂開）。"""
-        for text in ('114 建字第 0040 號 https://drive.google.com/a',
-                     '114建字第0040號https://drive.google.com/a'):
-            assert pair_permits_with_urls(text)[0], text
-            assert classify_pdf_candidate(pdf_with_text(text)) == CANDIDATE_IS_LIST, text
-        for text in ('案例：114建字第0040號', '臺北市老舊公寓增設電梯問答集'):
-            assert not pair_permits_with_urls(text)[0], text
-            assert classify_pdf_candidate(pdf_with_text(text)) == CANDIDATE_NOT_LIST, text
+    def test_the_validator_and_the_parser_answer_the_same_question(self, tmp_path):
+        """判定為清單 ⇔ 真正的 `parse_pdf_list()` 配得出東西。
+
+        r2 指出這支原本名不副實：它只拿字串呼叫配對函式，根本沒呼叫解析器，所以
+        證明不了「兩端一致」。現在對同一份 PDF bytes 同時問兩邊。
+        """
+        cases = [
+            ('114 建字第 0040 號 https://drive.google.com/a',), 
+            ('114建字第0040號https://drive.google.com/a',),
+            ('封面', '114建字第0041號https://drive.google.com/b'),
+        ]
+        for pages in cases:
+            pdf = pdf_with_text(*pages)
+            assert classify_pdf_candidate(pdf) == CANDIDATE_IS_LIST, pages
+            assert _parse(pdf, tmp_path), f'驗證說是清單，解析卻配不出來：{pages}'
+        for pages in [('案例：114建字第0040號',), ('臺北市老舊公寓增設電梯問答集',)]:
+            pdf = pdf_with_text(*pages)
+            assert classify_pdf_candidate(pdf) == CANDIDATE_NOT_LIST, pages
+            assert not _parse(pdf, tmp_path), f'驗證說不是清單，解析卻配得出來：{pages}'
 
     def test_a_truncated_response_is_unreadable_not_rejected(self):
         """r1 minor 3：截斷的回應重試下一次可能就完整了，不可以當成「候選不對」。"""
@@ -224,3 +236,68 @@ class TestTheContentCheck:
             raise Exception('壞掉的 PDF')
         monkeypatch.setattr(sp.pypdf, 'PdfReader', _boom)
         assert classify_pdf_candidate(b'%PDF-1.7 broken') == CANDIDATE_UNREADABLE
+
+
+def _parse(pdf_bytes, tmp_path):
+    """用**真正的** parse_pdf_list() 解析這份 bytes，回 mapping。"""
+    path = tmp_path / 'probe.pdf'
+    path.write_bytes(pdf_bytes)
+    ps = sp.PermitSync(city={'name': '測試', 'pdf_list_url': 'http://static.example/l.pdf'})
+    with contextlib.redirect_stdout(io.StringIO()):
+        return ps.parse_pdf_list(str(path))
+
+
+class TestTheSecondReviewRoundFindings:
+    """r2 major：驗證端少了 `strip_page_footer()`，與解析端的輸入不同。
+
+    頁碼會被「清掉所有空白」黏到內容上（這正是 strip_page_footer 存在的原因：
+    2026-09-29 實測 440 案中 19 個 Drive folder ID 被頁碼改壞）。驗證端沒剪頁尾時
+    兩個方向都會錯，而且錯的方式相反。
+    """
+
+    def test_a_permit_split_across_pages_with_footers(self, tmp_path):
+        """修正前：驗證端得到 `114建字第1/20040號` → 判成不是清單 → 真清單被跳過。"""
+        pdf = pdf_with_text('114建字第\n1 / 2', '0040號 https://drive.google.com/a\n2 / 2')
+        assert classify_pdf_candidate(pdf) == CANDIDATE_IS_LIST
+        assert _parse(pdf, tmp_path) == {'114建字第0040號': 'https://drive.google.com/a'}
+
+    def test_a_page_number_glued_to_a_url_is_not_a_pair(self, tmp_path):
+        """修正前：驗證端把頁碼當網址、配出 `https://1/1` → 判成清單；
+
+        解析端剪掉頁尾後只剩 `https://`，回空 mapping——而這時已經 return，
+        後面的候選全部失去機會。
+        """
+        pdf = pdf_with_text('114建字第0040號 https://\n1 / 1')
+        assert classify_pdf_candidate(pdf) == CANDIDATE_NOT_LIST
+        assert _parse(pdf, tmp_path) == {}
+
+    def test_a_permit_broken_by_a_newline_on_one_page(self):
+        """r2 另指出：原本的「跨行」測試其實是跨三頁，單頁換行沒測到。"""
+        assert classify_pdf_candidate(
+            pdf_with_text('114建字第\n0040號\nhttps://drive.google.com/a')) == CANDIDATE_IS_LIST
+
+    def test_a_pair_that_only_completes_on_the_last_page(self):
+        """增量接續不可以漏掉「建照號在前幾頁、網址在最後一頁」的配對。"""
+        pages = ['114建字第0040號'] + ['（中間沒有東西）'] * 5 + ['https://drive.google.com/a']
+        assert classify_pdf_candidate(pdf_with_text(*pages)) == CANDIDATE_IS_LIST
+
+    def test_the_cost_stays_linear_in_the_document(self, monkeypatch):
+        """r2 minor：每頁都重 join 全部已讀文字 → O(L × P²)，錯候選會佔住整輪。
+
+        判準用「丟進配對函式的字數」而不是耗時（耗時斷言會不穩）。真正的不變式是
+        **單次呼叫最多只看到「一頁＋接續尾巴」**；累積式實作的單次呼叫會長到整份
+        文件那麼大。
+        """
+        pages = [f'第{i}頁' + '沒有任何建照號碼的內文。' * 16 for i in range(30)]
+        total_chars = sum(len(s) for s in pages)
+        longest = max(len(s) for s in pages)
+        seen = []
+        real = sp.pair_permits_with_urls
+        monkeypatch.setattr(sp, 'pair_permits_with_urls',
+                            lambda s: (seen.append(len(s)), real(s))[1])
+        assert classify_pdf_candidate(pdf_with_text(*pages)) == CANDIDATE_NOT_LIST
+        assert max(seen) <= longest + sp._CARRY_OVER_CHARS, (
+            f'單次呼叫最多應為「一頁（{longest}）＋尾巴（{sp._CARRY_OVER_CHARS}）」，'
+            f'實際最大 {max(seen)}——看起來是整份累積')
+        assert sum(seen) < 2 * total_chars, (
+            f'丟進配對的總字數 {sum(seen)} 應為線性（文件共 {total_chars} 字）')
