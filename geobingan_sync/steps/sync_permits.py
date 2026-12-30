@@ -105,15 +105,33 @@ from geobingan_sync.config import escape_drive_query as _escape_drive_query
 from geobingan_sync.permit_utils import normalize_permit as _normalize_permit
 
 
-def resolve_list_pdf_url(page_url: str, timeout: int = 30):
-    """從建管處「建築工地監測數據雲端資料庫清單」發布頁動態解析當前清單 PDF 連結。
+#: 清單檔名的樣式（民國日期，如 `表單回復_1151202.pdf`）。只拿來**排序**候選，
+#: 不拿來否決：政府哪天改名，排序失去提示，但內容驗證那關仍然擋得住。
+_LIST_NAME_HINT = re.compile(r'表單回復')
 
-    頁面以 `Download.ashx?u=<base64 檔案路徑>&n=<base64 檔名>` 連結提供清單；政府
-    改版時會換成新 relfile 路徑（檔名常帶民國日期，如 表單回復_1150902.pdf），所以
-    寫死 pdf_list_url 會一直抓到舊版。此處抓頁面、取出該 PDF 下載連結。
 
-    回傳 (absolute_url, filename) 或 None（任何失敗都回 None，由呼叫端 fallback
-    到設定的靜態 pdf_list_url，確保 nightly 不會因頁面改版而中斷）。
+class _NotThePermitList(Exception):
+    """下載到的是 PDF，但內容不是建照清單——換下一個候選，不要重試同一個。"""
+
+
+def resolve_list_pdf_candidates(page_url: str, timeout: int = 30):
+    """從建管處發布頁解析出**所有**清單 PDF 候選，依「像不像清單」排序。
+
+    頁面以 `Download.ashx?u=<base64 檔案路徑>&n=<base64 檔名>` 連結提供附件；政府
+    改版時會換成新 relfile 路徑（檔名常帶民國日期，如 表單回復_1151202.pdf），所以
+    寫死 pdf_list_url 會一直抓到舊版。
+
+    🔴 **2026-12-30 事故**：原本這支叫 `resolve_list_pdf_url()`，回的是「頁面上第一個
+    `.pdf` 連結」。那天發布頁多掛了一份「臺北市老舊公寓增設電梯問答集」（掃描版、
+    193 頁、43 MB），它佔了第 1、2、4 個連結，**真正的清單排在第 3 個、內容動都沒動**
+    ——於是那輪下載到問答集、177 頁抽不到文字、0 筆建照號，台北市同步整個停擺。
+    「頁面上第一個 PDF」從來就不是「清單」的辨識依據，只是當時剛好成立。
+
+    現在回的是**候選清單**（依序嘗試），並把重複的連結去掉（那天問答集就重複了 3 次，
+    不去重的話會把同一份錯檔下載三遍、每次都吃 43 MB 和一次驗證）。
+
+    回傳 `[(absolute_url, filename), ...]`，任何失敗回 `[]`（由呼叫端 fallback 到
+    設定的靜態 pdf_list_url，確保 nightly 不會因頁面改版而中斷）。
     """
     import base64
     import urllib.parse
@@ -124,7 +142,7 @@ def resolve_list_pdf_url(page_url: str, timeout: int = 30):
                                 timeout=timeout, verify=False)
         resp.raise_for_status()
         html = resp.text
-        # 取頁面上所有 Download.ashx 連結，挑檔名/路徑為 PDF 的第一個
+        found, seen = [], set()
         for raw in re.findall(r'href="([^"]*Download\.ashx\?[^"]*)"', html):
             href = raw.replace('&amp;', '&')
             fname = ''
@@ -134,15 +152,50 @@ def resolve_list_pdf_url(page_url: str, timeout: int = 30):
                     fname = base64.b64decode(urllib.parse.unquote(m.group(1)) + '==').decode('utf-8', 'ignore')
                 except Exception:
                     fname = ''
-            if fname.lower().endswith('.pdf') or '.pdf' in href.lower():
-                return urllib.parse.urljoin(page_url, href), fname
-        return None
+            if not (fname.lower().endswith('.pdf') or '.pdf' in href.lower()):
+                continue
+            url = urllib.parse.urljoin(page_url, href)
+            if url in seen:
+                continue
+            seen.add(url)
+            found.append((url, fname))
+        # 檔名像清單的排前面；同一組維持頁面原本的順序（sorted 是穩定排序）
+        return sorted(found, key=lambda c: 0 if _LIST_NAME_HINT.search(c[1]) else 1)
     except Exception:
-        return None
+        return []
 
 
-# 頁尾殘留特徵：網址結尾是「數字/數字」。只用來出聲提醒，不用來修剪——
-# 真實網址結尾也可能長得像 `/12/30`，靠樣式猜會誤傷。
+def looks_like_permit_list(content: bytes) -> bool:
+    """這份 PDF 的內容**真的是建照清單**嗎——看裡面有沒有建照號碼。
+
+    為什麼要有這一關：檔名與頁面位置都只是提示，政府換名、換順序、或多掛一份
+    同樣以 `.pdf` 結尾的文件，提示就失效了（2026-12-30 就是這樣）。唯一靠得住的
+    是「內容裡找不找得到建照號」——那正是下游 `parse_pdf_list()` 要的東西。
+
+    **掃到第一個就停**，所以對的候選幾乎不花時間。實測（2026-12-30，本機）：
+    真清單 39 頁、第一個建照號就在第 1 頁 → 0.1 秒；問答集 193 頁整份掃完
+    → 14 秒。沒有設「只掃前 N 頁」的上限，是因為那會誤殺「前面有封面或目錄」
+    的清單；14 秒換一次正確判斷，而且只有候選是錯檔時才會付這個成本。
+    """
+    try:
+        reader = pypdf.PdfReader(io.BytesIO(content))
+        for page in reader.pages:
+            try:
+                text = page.extract_text() or ''
+            except Exception:                                   # noqa: BLE001
+                continue                 # 單頁抽取失敗不代表整份不是清單
+            if PERMIT_PATTERN.search(text):
+                return True
+        return False
+    except Exception:                                           # noqa: BLE001
+        return False                     # 連 PDF 都讀不開，當然不是清單
+
+
+#: 建照號碼的樣式。**解析與驗證必須用同一個**：2026-12-30 抓錯文件那次之所以
+#: 只能靠「解析出 0 筆」事後才發現，就是因為下載端完全沒有任何內容判準；補上
+#: 驗證時若兩邊各寫一份正則，哪天改了一邊就會出現「驗證過但解析不出來」。
+PERMIT_PATTERN = re.compile(r'(\d{2,3}建字第\d{3,5}號)')
+
 _PAGE_FOOTER_LEAK = re.compile(r'\d{1,3}/\d{1,3}$')
 
 
@@ -350,11 +403,12 @@ class PermitSync:
         # 所以每個候選各自 retry，耗盡後換下一個，而非卡死在動態 URL。
         candidates = []
         if self.list_page_url:
-            resolved = resolve_list_pdf_url(self.list_page_url)
+            resolved = resolve_list_pdf_candidates(self.list_page_url)
             if resolved:
-                dyn_url, fname = resolved
-                print(f"🔗 動態解析到最新清單：{fname or dyn_url}")
-                candidates.append(('動態', dyn_url, fname or dyn_url.rsplit('/', 1)[-1]))
+                names = '、'.join(f or u.rsplit('/', 1)[-1] for u, f in resolved)
+                print(f"🔗 發布頁上的 PDF 候選（依序嘗試）：{names}")
+                for dyn_url, fname in resolved:
+                    candidates.append(('動態', dyn_url, fname or dyn_url.rsplit('/', 1)[-1]))
             else:
                 print("⚠️  發布頁動態解析失敗，改用靜態 pdf_list_url（可能非最新版）")
         if self.pdf_list_url and self.pdf_list_url not in [u for _, u, _ in candidates]:
@@ -375,23 +429,39 @@ class PermitSync:
                     response.raise_for_status()
                     if not response.content[:5].startswith(b'%PDF'):
                         raise ValueError(f'回應非 PDF（前 16 bytes: {response.content[:16]!r}）')
+                    # 🔴 2026-12-30：是 PDF **不代表是清單**。那天下載到的是同一個
+                    # 發布頁上的「增設電梯問答集」，`%PDF` 這關照樣過，一路到解析
+                    # 才發現 0 筆建照號——而那時已經來不及，整輪同步停擺。內容驗證
+                    # 要放在「採用這個候選」之前。
+                    if not looks_like_permit_list(response.content):
+                        raise _NotThePermitList(
+                            f'下載到的 PDF 裡找不到任何建照號碼'
+                            f'（{len(response.content)} bytes）——這不是建照清單')
                     with open(pdf_path, 'wb') as f:
                         f.write(response.content)
                     print(f"✅ 列表已下載（{label}）: {len(response.content)} bytes")
                     self.list_source, self.list_label = label, display
                     return pdf_path
+                except _NotThePermitList as e:
+                    # 內容不對不是 transient：同一個 URL 重試幾次都會拿到同一份檔，
+                    # 重試只是白等。直接換下一個候選。
+                    last_err = e
+                    print(f"⚠️  {display}：{e}，改試下一個候選…")
+                    break
                 except Exception as e:
                     last_err = e
                     if attempt < max_attempts:
                         wait = 5 * attempt
                         print(f"⚠️  下載失敗（{label} 第 {attempt}/{max_attempts} 次）: {e}；{wait}s 後重試")
                         time.sleep(wait)
-            print(f"⚠️  {label} URL 重試耗盡，改試下一個候選…")
+            else:
+                print(f"⚠️  {label} URL 重試耗盡（{display}），改試下一個候選…")
         # 原本是 sys.exit(1)。SystemExit 繼承 BaseException，run() 的
         # `except Exception` 接不到 → _run_error 留 None，健康檢查只能說
         # 「原因未記錄」；城市迴圈的 except Exception 也接不到，後續城市直接中止。
         # 改拋具體例外，讓兩層都接得到（review #112 P2）。
-        raise RuntimeError(f'下載建案列表失敗（所有候選皆失敗）: {last_err}')
+        raise RuntimeError(f'下載建案列表失敗（{len(candidates)} 個候選都不是可用的建照清單）'
+                           f': {last_err}')
     
     def parse_pdf_list(self, pdf_path: str) -> Dict[str, str]:
         print("\n📖 解析 PDF 列表 (智慧分塊演算法)...")
@@ -435,7 +505,7 @@ class PermitSync:
 
         # 步驟 1: 找出所有「建照號碼」的位置 (插旗)
         # 使用 iterator 記錄每一個 match 的 start/end 位置
-        permit_matches = list(re.finditer(r'(\d{2,3}建字第\d{3,5}號)', clean_text))
+        permit_matches = list(PERMIT_PATTERN.finditer(clean_text))
         
         if not permit_matches:
             print("❌ 錯誤: 未找到任何建照號碼，請檢查 PDF 內容")

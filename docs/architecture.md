@@ -426,9 +426,14 @@ cities.json（多城市配置）
     ▼ 依 source_type 分流
     │
     ├── PDF: 解析清單來源 → 下載政府 PDF → 智慧分塊解析
-    │       resolve_list_pdf_url(list_page_url)：從建管處發布頁抓當前 Download.ashx 連結
-    │       候選依序 [動態 → 靜態 pdf_list_url]，各自 retry；raise_for_status + 驗 %PDF 開頭
+    │       resolve_list_pdf_candidates(list_page_url)：抓發布頁上**所有** Download.ashx
+    │       PDF 連結、去重，檔名像清單的（表單回復）排前面
+    │       候選依序 [動態候選… → 靜態 pdf_list_url]，各自 retry
+    │       每個候選都要過三關：raise_for_status → 驗 %PDF 開頭 →
+    │       looks_like_permit_list()「內容裡真的找得到建照號」才採用
     │       （PR #78：政府改版會換 relfile 路徑，寫死網址曾同步過期清單 8 個月）
+    │       （2026-12-30：發布頁多掛一份問答集、佔掉第 1 個連結，當時「挑第一個 PDF」
+    │        的寫法下載到 193 頁的掃描手冊 → 0 筆建照號 → 台北市同步停擺一整輪）
     │       解析後寫 list_fingerprint.json（PR #82）：記錄來源（動態／靜態）、檔名、
     │       建照數與內容 hash；內容變更發資訊性通知，退回靜態或 >60 天未變由
     │       health_check 告警——否則 #78 的 fallback 會靜默退化回原本的 bug
@@ -1218,7 +1223,7 @@ config.py (from .env)  →  環境變數  →  硬編碼預設值
 | `test_drive_utils.py` | drive_utils.build_folder_resolver | 8 | 無 |
 | `test_report_template.py` | report_template (HTML + CSV + XSS) | 11 | tempfile |
 | `test_csv_import.py` | sync_permits.load_csv_list | 8 | tempfile |
-| `test_resolve_list_pdf_url.py`／`test_download_pdf_list_fallback.py` | 清單動態解析與候選 fallback（PR #78） | 7 | monkeypatch |
+| `test_resolve_list_pdf_candidates.py`／`test_download_pdf_list_fallback.py` | 清單動態解析、候選排序與去重、**內容驗證「這份 PDF 真的是建照清單」**（PR #78；2026-12-30 抓錯文件事故） | 24 | monkeypatch ＋ `tests/pdf_fixtures.py` 造的最小真 PDF |
 | `test_alert_state.py`／`test_notify_mention.py`／`test_health_check_dedup.py` | 告警去重/升級、送達才落狀態、namespace 分離、mention payload（PR #79） | 23 | tmp_path |
 | `test_budget.py`／`test_check_parse_backlog.py`／`test_process_single_pdf_classification.py`／`test_upload_response_classification.py` | 預算守門（預留/退還/跨日/POST 前守門/8 子程序併發/重推與上傳共用日額度）、解析積壓與預算檢查、回應分類（PR #80） | 40+ | tmp_path, subprocess |
 | `test_list_parse_completeness.py` | 清單 PDF 部分抽頁：空白頁／拋例外都標成不完整（其餘頁照用）、指紋不覆寫基線也不報移除、沒有基線時 fail-closed、恢復不算變更、health_check 報 error、送通知不會讓告警靜默、production 接線把完整性傳到指紋 | 12 | tmp_path |
