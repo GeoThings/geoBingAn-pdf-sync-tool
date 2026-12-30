@@ -20,7 +20,7 @@ from pdf_fixtures import PERMIT_LIST_PDF
 DYN = 'http://dyn.example/list.pdf'
 STATIC = 'http://static.example/list.pdf'
 #: 🔴 2026-12-30 之後不能再用假的 PDF bytes：`download_pdf_list()` 會在採用候選前
-#: 驗證「內容裡找不找得到建照號」，假 bytes 會被那道驗證擋下。為了讓測試過而去
+#: 驗證「配不配得出建照號→網址」，假 bytes 會被那道驗證擋下。為了讓測試過而去
 #: patch 掉驗證，等於把這次事故要修的東西測掉了——所以改用真的讀得出建照號的
 #: 最小 PDF（見 tests/pdf_fixtures.py）。
 GOOD_PDF = PERMIT_LIST_PDF

@@ -6,8 +6,9 @@
 沒動——於是那輪下載到問答集、177 頁抽不到文字、0 筆建照號，台北市同步整個停擺
 （47.6 分鐘後以「步驟1: 同步 PDF 失敗」收尾）。
 
-現在兩道防線：檔名樣式**排序**候選（便宜的提示），下載後**驗證內容真的有建照號**
-才採用（唯一靠得住的判準）。檔名那道失效時（政府改名）內容那道仍然擋得住。
+現在兩道防線：檔名樣式**排序**候選（便宜的提示），下載後**驗證真的配得出
+「建照號→網址」**才採用（唯一靠得住的判準，而且與下游解析端是同一支函式）。
+檔名那道失效時（政府改名）內容那道仍然擋得住。
 """
 import base64
 import contextlib
@@ -292,9 +293,13 @@ class TestTheSecondReviewRoundFindings:
         seen = []
         real = sp.pair_permits_with_urls
         monkeypatch.setattr(sp, 'pair_permits_with_urls',
-                            lambda s: (seen.append(len(s)), real(s))[1])
+                            lambda s: (seen.append(s), real(s))[1])
         assert classify_pdf_candidate(pdf_with_text(*pages)) == CANDIDATE_NOT_LIST
-        assert len(seen) == 1, f'配對應只跑一次，實際 {len(seen)} 次（看起來是逐頁判斷）'
+        # r4 nit：只斷言「跑一次」守不住 docstring 宣稱的「輸入是整份文件」——
+        # 退化成只把最後一頁交給配對函式，次數一樣是 1、結果一樣是 NOT_LIST。
+        assert seen == [''.join(pages)], (
+            f'配對應只跑一次、且輸入就是整份文件；實際跑了 {len(seen)} 次、'
+            f'各段長度 {[len(s) for s in seen]}（文件共 {len(chr(0).join(pages)) - len(pages) + 1} 字）')
 
 
 class TestTheThirdReviewRoundFindings:

@@ -14,8 +14,8 @@ from geobingan_sync.steps import sync_permits
 from geobingan_sync.steps.sync_permits import PermitSync
 from pdf_fixtures import PERMIT_LIST_PDF
 
-#: 🔴 2026-12-30 之後，`download_pdf_list()` 會在採用候選前驗證「內容裡找不找得到
-#: 建照號」，所以這裡不能再用 `b'%PDF-1.4 fake'` 這種假 bytes——那會被驗證擋下，
+#: 🔴 2026-12-30 之後，`download_pdf_list()` 會在採用候選前驗證「配不配得出
+#: 建照號→網址」，所以這裡不能再用 `b'%PDF-1.4 fake'` 這種假 bytes——那會被驗證擋下，
 #: 這幾支測的 retry loop 就永遠走不到成功那條。改用真的讀得出建照號的最小 PDF。
 LIST_PDF = PERMIT_LIST_PDF
 
