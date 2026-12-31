@@ -38,7 +38,8 @@ from google.oauth2 import service_account
 from googleapiclient.discovery import build
 
 from geobingan_sync.mirror_types import is_uploadable_pdf
-from geobingan_sync import permit_registry, step_results, step_round
+from geobingan_sync import (match_ledger, permit_registry, step_results,
+                            step_round)
 
 #: 路徑只有一份，住在 permit_registry（健檢也讀同一個常數）。
 REGISTRY_FILE = permit_registry.REGISTRY_FILE
@@ -1195,14 +1196,9 @@ registry_stats = permit_registry.stats
 #: 這一步的輪次帳本，和步驟 1.5 用的是**同一份**（`geobingan_sync.step_round`）。
 #: pending 回頭認定、版本確定才歸零那些規則是 2026-12-29 七輪外部審查打出來的，
 #: 複製第二份就一定會漂開（Q-226）。
-_LEDGER = step_round.RoundLedger(
-    step=step_results.MATCH,
-    version_field='registry_version', known_field='version_known',
-    read_version=registry_version,
-    label='步驟 2.5', lamp='名稱比對',
-    # 這一步的產物由多次寫入組成（逐城市各存一次檔），所以「版本前進了」不足以
-    # 證明這一輪完成了——見 step_round.RoundLedger 的 zero_requires_ok。
-    zero_requires_ok=True)
+#: 帳本實例住在 `geobingan_sync/match_ledger.py`——健檢也要用同一個，而健檢不能
+#: import 這支（requests／google／dotenv）。四個判定者共用一份規則，見那支的檔頭。
+_LEDGER = match_ledger.LEDGER
 
 
 def begin_round(base: str = None, now=None, registry_path: str = None) -> dict:
@@ -1218,16 +1214,19 @@ def begin_round(base: str = None, now=None, registry_path: str = None) -> dict:
 
 
 def record_result(ok: bool, reason=None, began_with: int = None, base: str = None,
-                  now=None, registry_path: str = None, stats: dict = None) -> dict:
-    """收尾：把這一輪的結論寫下來；四條分支見 `step_round.RoundLedger.conclude`。
+                  now=None, registry_path: str = None, stats: dict = None,
+                  published_all: bool = False) -> dict:
+    """收尾：把這一輪的結論寫下來；分支見 `step_round.RoundLedger.conclude`。
 
-    這裡的「版本」是 registry 自己的 `max(updated_at)`，所以 `ok` 的意思是這一輪
-    的 `build_registry()` 走完了——它收尾一定會經過 `commit_registry_with_deaths()`
-    把 registry 原子寫回去，此刻讀到的版本就是它寫的。
+    這裡的「版本」是**發布收據**的身分，由 `commit_registry_with_deaths()` 在原子
+    換上 registry 之後寫下。`ok` 的意思是這一輪的 `build_registry()` 走完了；
+    `published_all` 的意思是「要跑的城市都發布過了」——發布完成之後才出錯時，
+    產物是新的，錯在別的地方（🔴 第四輪外部審查的第 5 項）。
     """
     return _LEDGER.conclude(ok=ok, reason=reason, began_with=began_with,
                             extra=stats or registry_stats(registry_path),
-                            base=base, now=now, version_source=registry_path)
+                            base=base, now=now, version_source=registry_path,
+                            published_all=published_all)
 
 
 def main(argv=None) -> int:
@@ -1254,20 +1253,34 @@ def main(argv=None) -> int:
     cities = get_cities_for_cli(args.city)
 
     carried = begin_round().get('consecutive_failures')
+    published = 0                     # 已經確認發布過的城市數
+    before = registry_version()
     try:
         for city in cities:
+            before = registry_version()
             build_registry(city=city)
+            published += 1
     except Exception as e:                                          # noqa: BLE001
         # traceback 留著（步驟 1.5 那邊刻意不留）：那一步只包一個
         # `scan_and_save()`，型別＋訊息就足以定位；`build_registry()` 是三百多行、
         # 打三個外部來源的流程，少了 frame 就只知道「逾時」卻不知道逾時在哪一段。
         # 走 stderr，所以它不會混進 stdout 的結論行，但仍會進 log（shell 是 2>&1）。
+        # 拋例外的那個城市，在拋之前有沒有已經發布過？（registry 與收據都已原子
+        # 換上，之後寫 URL 404 CSV 才失敗，就會落在這裡。）
+        after = registry_version()
+        if isinstance(after, str) and after != before:
+            published += 1
+        published_all = published == len(cities)
         traceback.print_exc()
         fail = record_result(False, reason=f'{type(e).__name__}: {e}',
-                             began_with=carried)
+                             began_with=carried, published_all=published_all)
         print(f"❌ 建案名稱比對失敗: {type(e).__name__}: {e}")
-        print(f"   registry 這輪沒有更新（連續 {fail.get('consecutive_failures')} 輪）；"
-              f"健檢的「名稱比對」連 2 輪轉 ⚠️、連 3 輪轉 ❌。")
+        if published_all:
+            print("   registry 已經全部更新完才出錯（發布收據有前進），"
+                  "所以不計入「連續幾輪沒更新」；但這一步仍算失敗。")
+        else:
+            print(f"   registry 這輪沒有更新（連續 {fail.get('consecutive_failures')} 輪）；"
+                  f"健檢的「名稱比對」連 2 輪轉 ⚠️、連 3 輪轉 ❌。")
         return 1
     done = record_result(True)
     permits, named = done.get('permits'), done.get('named')

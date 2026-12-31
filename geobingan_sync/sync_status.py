@@ -103,17 +103,33 @@ def format_match_line(match=_MATCH_NOT_GIVEN) -> str:
         return '比對: 未取得（呼叫端沒有提供步驟 2.5 的結果）'
     if not isinstance(match, dict):
         return '比對: 未取得（步驟 2.5 這輪沒有寫下結果，或本輪起點不明）'
+    # 🔴 第四輪外部審查的第 6 項：「做完了」和「確認發布過了」是兩件事，摘要
+    # 原本把它們當成同一件。兩個方向都會出事：
+    #   * registry 換上去了、但發布收據寫不出來 → `ok=True`、`republished=False`。
+    #     摘要印「✅ registry …」，而健檢那邊的連續次數**維持不動**（沒有確認到
+    #     新版本），於是一則警告可以跨過好幾輪成功的重建一直掛著，而每一輪的摘要
+    #     都說一切正常。
+    #   * 全部城市都發布完了、之後寫 URL 404 CSV 才失敗 → `ok=False`、
+    #     `republished=True`。印「❌ 未更新」是錯的，registry 明明是新的。
+    republished = match.get('republished')
+    permits, named = match.get('permits'), match.get('named')
+    if isinstance(permits, int) and isinstance(named, int):
+        counts = f'registry {permits:,} 筆、{named:,} 筆有名稱'
+    elif isinstance(permits, int):
+        counts = f'registry {permits:,} 筆（有名稱筆數未取得）'
+    else:
+        counts = 'registry 筆數未取得'
     if match.get('ok'):
-        permits = match.get('permits')
-        named = match.get('named')
-        if isinstance(permits, int) and isinstance(named, int):
-            return f'比對: ✅ registry {permits:,} 筆、{named:,} 筆有名稱'
-        if isinstance(permits, int):
-            return f'比對: ✅ registry {permits:,} 筆（有名稱筆數未取得）'
-        return '比對: ✅ 已更新（筆數未取得）'
+        if republished:
+            return f'比對: ✅ {counts}'
+        return (f'比對: ⚠️ 已重建（{counts}），但沒有確認到新的發布紀錄'
+                '——健檢的「名稱比對」這輪不會解除既有的連續計數')
     reason = match.get('reason') or '原因未記錄'
     fails = match.get('consecutive_failures')
     streak = f'，連續 {fails} 輪' if isinstance(fails, int) and fails > 1 else ''
+    if republished:
+        return (f'比對: ⚠️ registry 已更新（{counts}），'
+                f'但這一步在發布完成之後出錯（{reason}）')
     return f'比對: ❌ 未更新（{reason}）{streak}'
 
 
@@ -288,7 +304,15 @@ class SyncStatus:
                 degraded[name] = {
                     'reason': result.get('reason'),
                     'consecutive_failures': result.get('consecutive_failures'),
+                    # 發布完成之後才出錯時產物是新的，歷史裡要分得出來
+                    'republished': bool(result.get('republished')),
                 }
+            elif isinstance(result, dict) and name == 'match' \
+                    and not result.get('republished'):
+                # 做完了、但沒有確認到新的發布紀錄（例如收據寫不出來）。整輪仍算
+                # 成功，但這件事要留在歷史裡——健檢的連續計數不會因為這一輪解除。
+                degraded[name] = {'reason': '沒有確認到新的發布紀錄',
+                                  'republished': False}
         if degraded:
             history_entry["degraded_steps"] = degraded
 

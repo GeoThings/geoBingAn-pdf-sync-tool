@@ -113,6 +113,13 @@ def _registry_fresh_this_round():
     return bool(data.get('republished'))
 
 
+def _registry_version():
+    """目前的發布收據身分（只用來標記這份快照量的是哪一版）。"""
+    from geobingan_sync import permit_registry
+    v = permit_registry.version()
+    return v if isinstance(v, str) else None
+
+
 def save_snapshot():
     """儲存本週快照"""
     with open(f'{STATE_DIR}/permit_system_mapping.json', 'r', encoding='utf-8') as f:
@@ -143,6 +150,10 @@ def save_snapshot():
         # 下面三個數字的資料源（registry）這一輪有沒有重建；None＝不知道。
         # 趨勢那段靠它決定「不變」能不能講（Q-226）。
         'registry_fresh': _registry_fresh_this_round(),
+        # 這份快照是對哪一版 registry 量的（🔴 第四輪外部審查的第 8 項）：報表
+        # 沿用快照時要能確認「現在這份 registry 還是當時那一版」，否則一份早上
+        # 量到的 `registry_fresh: True` 會被拿去背書下午才換上去的資料。
+        'registry_version': _registry_version(),
         'statuses': statuses,
         'permits': sorted(mapping.keys()),
     }
@@ -173,6 +184,14 @@ def snapshot_for_report():
             with open(path, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if isinstance(data, dict):
+                # 這份快照量的還是現在這一版 registry 嗎？不是的話，它記的
+                # `registry_fresh` 不能拿來背書現在的資料（🔴 第四輪第 8 項）。
+                now_v = _registry_version()
+                was = data.get('registry_version')
+                if was != now_v:
+                    data = dict(data, registry_fresh='superseded')
+                    print(f"⚠️  今天的快照量的是另一版 registry（{was} → {now_v}）"
+                          f"——趨勢與警戒數字會標成「未取得」")
                 print(f"📸 沿用今天已存的快照: {path}")
                 return data
         except Exception as e:                                      # noqa: BLE001
@@ -246,6 +265,8 @@ def format_diff(diff):
         # 問不出來時，「不變」是沒有根據的（🔴 第一輪外部審查，Q-226）。
         if state == 'unwritten':
             return '更新狀態未取得（步驟 2.5 這輪沒寫下結果，數字可能沿用上一輪）'
+        if state == 'superseded':
+            return '更新狀態未取得（這份快照量的不是現在這一版 registry）'
         return '更新狀態未取得（沒有本輪起點，無法判斷 registry 有沒有重建）'
 
     lines = [

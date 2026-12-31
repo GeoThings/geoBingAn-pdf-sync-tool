@@ -114,6 +114,8 @@ def registry_caveat(fresh):
         return ''
     if fresh is False:
         return '步驟 2.5 這輪沒重建 registry，警戒數字沿用上一輪、不是現況'
+    if fresh == 'superseded':
+        return '這份數字量的不是現在這一版 registry，不是現況'
     return '步驟 2.5 這輪有沒有重建 registry 未取得，警戒數字可能沿用上一輪'
 
 
@@ -244,10 +246,16 @@ tr:nth-child(even) {{ background: #fafafa; }}
         # registry 停在上一輪時，週報 PDF 上會印一個「警戒 0」——跟快照趨勢當初
         # 印「→ 不變」是同一種謊，只是換了一個出口。
         _fresh = trend.get('registry_fresh')
+        # 🔴 第四輪外部審查的第 7 項：**趨勢是相減，兩端都要新鮮。**文字版
+        # （`format_diff`）第三輪就改了，這裡還在只看今天這一端。
+        if _fresh is True and trend.get('prev_registry_fresh') is not True:
+            _fresh = 'stale_baseline'
         if _fresh is True:
             _alerts = arrow(trend["alerts_change"])
         elif _fresh is False:
             _alerts = '<span style="color:#6b7280">未更新</span>'
+        elif _fresh == 'stale_baseline':
+            _alerts = '<span style="color:#6b7280">未更新（基準那一輪沒重建）</span>'
         else:
             _alerts = '<span style="color:#6b7280">更新狀態未取得</span>'
         html += f'<td style="border:none;padding:4px 12px">警戒 {_alerts}</td>'
@@ -284,7 +292,13 @@ tr:nth-child(even) {{ background: #fafafa; }}
 
     # Danger alerts
     if s['danger_alerts']:
-        html += '<h2 style="color:#dc2626">🔴 行動值超標建案 — 需立即評估</h2>\n<table>\n'
+        # 🔴 第四輪外部審查的第 10 項：卡片改成「—」了，這兩段標題卻還寫著
+        # 「需立即評估」「持續監控」——清單本身是上一輪的舊資料，標題卻在要求
+        # 讀的人現在就去處理。卡片旁那句註說的是「數字」，不涵蓋這兩段清單。
+        _hist = '（舊資料：' + _caveat + '）' if _caveat else ''
+        html += ('<h2 style="color:#dc2626">🔴 行動值超標建案 — '
+                 + ('需立即評估' if not _caveat else '上一輪的清單') + _hist
+                 + '</h2>\n<table>\n')
         html += '<tr><th>建照號碼</th><th>工地名稱</th><th>觸發日期</th><th>異常說明</th></tr>\n'
         for a in s['danger_alerts']:
             detail = '、'.join(a['details']) if a['details'] else '有感測器超過行動值'
@@ -294,7 +308,9 @@ tr:nth-child(even) {{ background: #fafafa; }}
 
     # Warning alerts
     if s['warning_alerts']:
-        html += '<h2 style="color:#d97706">⚠️ 警戒值超標建案 — 持續監控</h2>\n<table>\n'
+        html += ('<h2 style="color:#d97706">⚠️ 警戒值超標建案 — '
+                 + ('持續監控' if not _caveat else '上一輪的清單') + _hist
+                 + '</h2>\n<table>\n')
         html += '<tr><th>建照號碼</th><th>工地名稱</th><th>觸發日期</th></tr>\n'
         for a in s['warning_alerts']:
             a_name = a['name'] if a['name'] and a['name'] != '-' else '（未命名）'

@@ -372,7 +372,8 @@ iCloud Drive `Desktop & Documents` 同步是 macOS 預設開啟的、會把 `~/D
 │   ├── unsupported_sources.py（接不到的來源名單 + 定期重測，PR #103/#109）
 │   ├── step_results.py（步驟計數由產生端落檔，PR #104）
 │   ├── step_round.py（降級步驟的輪次帳本，步驟 1.5／2.5 共用，Q-226）
-│   ├── permit_registry.py（registry 的版本與筆數，只用標準庫，Q-226）
+│   ├── permit_registry.py（registry 的發布收據與筆數，只用標準庫，Q-226）
+│   ├── match_ledger.py（步驟 2.5 的帳本實例，產生端與健檢共用同一個）
 │   ├── analyze_decline.py（被 weekly_snapshot import，故在 package 內）
 │   ├── source_adapters/             ← 非 Drive 來源讀取器（PR #107/#108）
 │   │   ├── base.py（SourceFile／逐跳 SSRF 守門／zip 解包限額）
@@ -407,7 +408,7 @@ iCloud Drive `Desktop & Documents` 同步是 macOS 預設開啟的、會把 `~/D
 | `unsupported_sources.py` | 接不到的來源分類／彙總／定期重測／恢復偵測 | 120 cases |
 | `step_results.py` | 步驟計數落檔（unknown ≠ 0、跨輪邊界） | 47 cases |
 | `step_round.py` | 降級步驟的輪次帳本：`pending` 回頭認定（含 zombie）、版本兩邊都確定且不同才歸零、自稱成功但版本沒動時維持原值。**步驟 1.5 與 2.5 共用同一份**——這套規則是七輪外部審查打出來的，抄第二份一定會漂開（Q-226）。`zero_requires_ok`：產物由**多次寫入**組成的步驟（步驟 2.5 逐城市各存一次檔）要設 True——否則「城市 A 存完、城市 B 逾時」時版本已前進，失敗那一輪會被歸零，B 的名稱一直是舊的而健檢永遠綠燈。收緊處有三：`conclude()`、下一輪開頭的 `concluded_failures()`，以及「從沒有基準變成讀得到版本」那條捷徑（那條對步驟 1.5 是第七輪審查的結論——一次原子發布時被終止的那輪也許其實成功了；但對多次寫入的步驟，它會把明確記下來的失敗一起丟掉）。步驟 1.5 全部維持 False | 共用於兩支步驟的測試 |
-| `permit_registry.py` | `permit_registry.json` 的**發布收據**（版本）與筆數；**只用標準庫**，健檢才不必為了讀一個 JSON 相依 requests／google 用戶端／dotenv。版本錨點被外部審查打掉三版才定案：① `max(updated_at)` 會被一筆未來的戳記釘死（`build_registry()` 只刷新走訪到的建案），之後每次成功重建版本都不動；② 改成「排除未來的戳記」更糟——版本變成**時間的函數**，registry 一個字沒動，等到那筆戳記的時刻過去就看起來「發布了新版本」，健檢在沒有任何重建發生的情況下轉綠（假平安）；③ 內容指紋仍然是拿「內容相同」當「沒發布過」——一次什麼都沒走訪到的成功重建會被當成沒發布，而別的工具（如 `tools/cleanup_stale_folders.py --apply`）改到 registry 又會被當成發布過；④ **發布收據**：`commit_registry_with_deaths()` 原子換上 registry 之後，由發布的人自己寫下 `seq`＋`published_at`＋`pid`＋`run`。只比相等不比大小，所以時鐘往回跳也不會讓舊的看起來比較新。另有 `last_rebuilt()` 取收據的發布時間，**只進訊息、不參與判斷**（解析失敗、極端時區、未來值一律回 `None`，絕不讓裝飾用的值把整盞燈變成例外錯誤） | 31 cases |
+| `permit_registry.py` | `permit_registry.json` 的**發布收據**（版本）與筆數；**只用標準庫**，健檢才不必為了讀一個 JSON 相依 requests／google 用戶端／dotenv。版本錨點被外部審查打掉三版才定案：① `max(updated_at)` 會被一筆未來的戳記釘死（`build_registry()` 只刷新走訪到的建案），之後每次成功重建版本都不動；② 改成「排除未來的戳記」更糟——版本變成**時間的函數**，registry 一個字沒動，等到那筆戳記的時刻過去就看起來「發布了新版本」，健檢在沒有任何重建發生的情況下轉綠（假平安）；③ 內容指紋仍然是拿「內容相同」當「沒發布過」——一次什麼都沒走訪到的成功重建會被當成沒發布，而別的工具（如 `tools/cleanup_stale_folders.py --apply`）改到 registry 又會被當成發布過；④ **發布收據**：`commit_registry_with_deaths()` 原子換上 registry 之後，由發布的人自己寫下 `seq`＋`published_at`＋`pid`＋`run`＋`registry_digest`。只比相等不比大小，所以時鐘往回跳也不會讓舊的看起來比較新。`registry_digest` 把收據**綁在它所認證的那份 registry 上**：還原舊 registry 而留著新收據、把別的環境的收據複製過來、或別的工具改到 registry，都會讓兩者對不上 → 回「問不出版本」，判準在它恢復一致之前不作數（摘要只用來驗綁定，不當發布判準——那是第 ③ 版踩過的坑）。`None`（收據不見了）**不是一個發布身分**：證據消失就是證據消失，不可以當成「發布了新版本」而歸零。另有 `last_rebuilt()` 取收據的發布時間，**只進訊息、不參與判斷**（解析失敗、極端時區、未來值一律回 `None`，絕不讓裝飾用的值把整盞燈變成例外錯誤） | 31 cases |
 | `source_adapters/base.py` | SourceFile 白名單、逐跳守門、zip 解包限額 | 62 cases |
 
 設計原則：這些模組不依賴 `credentials.json` 或任何外部服務（lazy init），可在 CI 或乾淨環境直接 import 和測試。
@@ -642,7 +643,11 @@ Shared Drive
 
 ### 步驟 2.5：match_permits.py（建案名稱交叉比對）
 
-**已知的殘餘缺口**（既有問題，刻意不在這支處理，已登記待辦）：`fetch_live_alerts()` 等來源讀取失敗時回空字典而不是往外拋，所以「某個來源整個沒取到」仍然會被這一步記成成功、也會被記成「重新發布過」。要補的是讓 `build_registry()` 回報各來源的完整性，再由這裡決定要不要記成降級。
+**已知的殘餘缺口**（既有問題，刻意不在這支處理，已登記待辦）：
+
+1. `fetch_live_alerts()` 等來源讀取失敗時回空字典而不是往外拋，所以「某個來源整個沒取到」仍然會被這一步記成成功、也會被記成「重新發布過」。要補的是讓 `build_registry()` 回報各來源的完整性，再由這裡決定要不要記成降級。
+2. 帳本是**單筆紀錄**，沒有跨行程鎖（`run_weekly_sync.sh` 沒有 flock）。手動執行和排程重疊時，後開始的那一輪會用自己的起點覆寫紀錄，先開始的那一輪收尾時就比不到自己的起點——它的成功發布會被記成「未確認」。PID 檢查擋得住「把還在跑的那輪算成失敗」，擋不住紀錄被覆寫。這個暴露是從步驟 1.5 繼承的（同一種帳），要修得整步序列化或改成以輪次 ID 為鍵的不可變紀錄。
+3. 快照跑在步驟 3 之前，而 `permit_system_mapping.json` 是步驟 3 寫的，所以快照裡 mapping 那三個數字慢一輪（Q-227）。這支只負責 registry 那一側說實話。
 
 這一步**刻意不拖垮整輪**：失敗時 `run_weekly_sync.sh:378–380` 沿用現有 registry 繼續。
 2026-12-31 10:00 那輪因 `riskmap.today` 兩次 ReadTimeout 失敗，於是 registry 停在 12/29，
@@ -910,9 +915,9 @@ adapter 連的是外部文件指定的網址，與 link_resolver 同屬不可信
 | `folder_deaths.json` | 來源資料夾由活轉死的紀錄（append-only，附 detected 日期與 pdf_count）。**fail-closed**：先原子寫入此檔成功才提交 registry——順序相反時，中斷會讓 registry 已存 404、下輪 prior 非 alive，該次死亡永遠偵測不到；讀到損毀 JSON 一律 raise，不靜默重置以免丟失歷史。事件以 `(permit, source_url)` 去重（**不含日期**）——death 已寫、registry 提交失敗時，下一輪（排程每日跑，通常是隔天）prior 仍是 alive、會再次偵測到同一次死亡；鍵若含偵測日，去重只在同一天有效。同一建案換新 folder URL 後再失效會自然形成新事件 | 偵測到新失效時 | 否 |
 | `unsupported_sources.json` | 接不到的來源名單（permit → url／host／family／note／first_seen／last_seen，加上定期重測的 `probe_verdict`／`probed_at`／`probe_recovered_at`）。頂層帶 `baseline_since`（判定「近期新增」的基準，不可用每筆的 first_seen）與 `first_run`。**probe 欄位只在 URL 未變時保留** | 每次 sync 重建 | 否 |
 | `bundle_fetches.json` | bundle 來源（Dropbox zip）的抓取時間戳，7 天間隔。只在真的抓完才寫；read-modify-write 由模組級 `threading.Lock` 保護 + 唯一暫存檔名（**process 內保護，非 flock**） | adapter 抓取成功時 | 否 |
-| `permit_registry_receipt.json` | `permit_registry.json` 的發布收據：`seq`（累加）、`published_at`、`pid`、`run`。**由步驟 2.5 在原子提交 registry 之後立刻寫**，是「這一輪有沒有重新發布過」的唯一證據（不從產物內容反推，理由見 `permit_registry.py`）。收據被刪掉時 `seq` 從 1 重算——只會讓「版本沒有前進」（計數維持原值、不歸零），不會製造假平安 | 每次成功提交 registry | 否 |
+| `permit_registry_receipt.json` | `permit_registry.json` 的發布收據：`seq`（累加）、`published_at`、`pid`、`run`、`registry_digest`（綁定它所認證的那份 registry）。**由步驟 2.5 在原子提交 registry 之後立刻寫**，是「這一輪有沒有重新發布過」的唯一證據（不從產物內容反推，理由見 `permit_registry.py`）。收據被刪掉時 `seq` 從 1 重算——只會讓「版本沒有前進」（計數維持原值、不歸零），不會製造假平安 | 每次成功提交 registry | 否 |
 | `step_result_sync.json` / `step_result_upload.json` | 步驟計數由**產生端**落檔（synced／uploaded／failed／skipped 等），shell 不再從 log 文字 grep 回推。讀不到時回 `None` 而**不是 0**——「未取得」與「量到 0」必須分得開（119 輪 total_synced 都靜默顯示 0 就是這樣來的）。帶 run 起始時間做跨輪邊界 | 每個步驟結束 | 否 |
-| `step_result_match.json` | 步驟 2.5（建案名稱比對）的成敗與**連續失敗輪數**，規則與 `step_result_inventory.json` **同一份實作**（`step_round.RoundLedger`），差別只在版本錨點：這裡是**發布收據**的身分（記在 `registry_version`，確不確定記在 `version_known`），不是檔案 mtime，不是 `max(updated_at)`，也不是內容指紋——三種從產物反推的作法各有各的誤判，見 `permit_registry.py` 那一列。另記 `republished`：這一輪有沒有**確認重新發布過**。快照與週報讀這個欄位，不自己從 `ok` 再推一次（推第二次就會和帳本漂開）。歸零條件比步驟 1.5 嚴一級（`zero_requires_ok`）：要「確認版本前進」**且**「這一步自己回報成功」才歸零，因為它的產物是逐城市多次寫入。健檢的「名稱比對」讀它（連 2 輪 ⚠️、連 3 輪 ❌；版本對不上**而且那筆帳自己說成功**才當成已復原——只看版本的話，部分發布後被殺掉的那一輪會讓產生端算出的連續次數在健檢這一側被整個繞過）；摘要「比對:」那行讀本輪那筆；快照與週報 PDF 用它決定「名稱覆蓋」「監測警戒」「警戒」這幾個來自 registry 的數字能不能說「不變」 | 每輪兩次：進比對前一次（`pending`）、收尾一次 | 否 |
+| `step_result_match.json` | 步驟 2.5（建案名稱比對）的成敗與**連續失敗輪數**，規則與 `step_result_inventory.json` **同一份實作**（`step_round.RoundLedger`），差別只在版本錨點：這裡是**發布收據**的身分（記在 `registry_version`，確不確定記在 `version_known`），不是檔案 mtime，不是 `max(updated_at)`，也不是內容指紋——三種從產物反推的作法各有各的誤判，見 `permit_registry.py` 那一列。另記 `republished`：這一輪有沒有**確認重新發布過**。快照與週報讀這個欄位，不自己從 `ok` 再推一次（推第二次就會和帳本漂開）。`ok` 與 `republished` 是兩件事，摘要分成三種講法：都成立＝「✅」；做完了但沒有確認到發布紀錄（例如收據寫不出來）＝「⚠️ 已重建，但沒有確認到新的發布紀錄」（健檢的連續計數不會因為這一輪解除）；**所有城市都發布完之後才出錯**（例如寫 URL 404 CSV 失敗）＝「⚠️ registry 已更新，但這一步在發布完成之後出錯」，而且不計入「連續幾輪沒更新」——對一份每輪都在更新的產物告警是假告警。歸零條件比步驟 1.5 嚴一級（`zero_requires_ok`）：要「確認版本前進」**且**「這一步自己回報成功」才歸零，因為它的產物是逐城市多次寫入。健檢的「名稱比對」讀它（連 2 輪 ⚠️、連 3 輪 ❌）。健檢**直接呼叫帳本自己的 `concluded_failures()`**（只讀不寫，實例在 `match_ledger.py`），不另外實作一次判定——原本各自實作的時候，被看門狗殺掉的那一輪產生端算 2 輪、健檢算 1 輪，而且健檢要等到下一輪開始才看得到；沒有下一輪就永遠不會出聲。另外「還沒有發布收據」只有在**沒有累積到要出聲的失敗**時才安靜：已經記下來的失敗是產生端自己寫的證據，不需要收據也成立（否則這套上線後只要步驟 2.5 一直失敗，12-31 那次事故可以原封不動地繼續下去）；摘要「比對:」那行讀本輪那筆；快照與週報 PDF 用它決定「名稱覆蓋」「監測警戒」「警戒」這幾個來自 registry 的數字能不能說「不變」 | 每輪兩次：進比對前一次（`pending`）、收尾一次 | 否 |
 | `step_result_inventory.json` | 步驟 1.5（雲端硬碟清單）的成敗與**連續失敗輪數**（`consecutive_failures`，**確認發布了不同版本才歸零**；自稱成功但版本沒動或讀不到時維持原值）。數的是「`last_scan` 沒有前進的輪次」，並把當下的清單版本記在 `inventory_scan`、那個值確不確定記在 `scan_known`（問不出版本時沿用前一筆並標成 `false`——`null` 不可以同時代表「確認沒有版本」和「問不出來」；**沒有基準的計數健檢不採信**，而且從沒有基準變成讀得到版本的那一刻，之前那段無法確認連續性的帳會丟掉）：兩邊都確定且不同時連續才歸零（掉帳大多自己癒合），健檢也只在版本相符時採信。進行中那筆還記著寫它的 `pid`，回頭認定失敗前要先確認那個行程真的終止了（含 zombie）。進掃描前先寫一筆 `pending: True`，行程被看門狗 SIGKILL 時由下一輪開頭回頭認定成失敗。健檢的絕對判準讀它（連 2 輪 ⚠️、連 3 輪 ❌）——相對判準比的是 `last_scan` 與 `last_run`，兩邊一起停就凍結，連假期間抓不到持續失敗。摘要那行讀的是**本輪**那筆（帶跨輪邊界），健檢讀的是跨輪累計（刻意不帶邊界） | 每輪兩次：進掃描前一次（`pending`）、收尾一次；被看門狗殺掉就只剩前面那次 | 否 |
 
 ### Weekly snapshots：local-only state（PR #45）
@@ -1243,7 +1248,7 @@ config.py (from .env)  →  環境變數  →  硬編碼預設值
 | `test_report_template.py` | report_template (HTML + CSV + XSS) | 11 | tempfile |
 | `test_csv_import.py` | sync_permits.load_csv_list | 8 | tempfile |
 | `test_resolve_list_pdf_candidates.py`／`test_download_pdf_list_fallback.py` | 清單動態解析、候選排序與去重、**內容驗證「配得出建照號→網址」**（PR #78；2026-12-30 抓錯文件事故） | 39 | monkeypatch ＋ `tests/pdf_fixtures.py` 造的最小真 PDF |
-| `test_match_step_result.py` | 步驟 2.5 的成敗落檔、版本三態、健檢「名稱比對」連 2／3 輪、摘要「比對:」那行、快照趨勢不准在資料沒更新時說「不變」，以及**正式流程真的接上了**（shell 把本輪起點注入快照）（Q-226）。含部分城市發布、發布收據的四種情境（重複內容仍算發布／別人改到 registry 不算發布／版本不隨時間改變／收據被刪）、歷史降級紀錄、週報 PDF 的卡片與 ClickUp 摘要、真正跑一次 `save_snapshot()` 看落在磁碟上的那份 JSON，以及「假的 python3 實際跑一次 shell 片段」證明環境變數真的傳進去（快照與週報兩行都驗） | 93 | tmp_path, monkeypatch, subprocess |
+| `test_match_step_result.py` | 步驟 2.5 的成敗落檔、版本三態、健檢「名稱比對」連 2／3 輪、摘要「比對:」那行、快照趨勢不准在資料沒更新時說「不變」，以及**正式流程真的接上了**（shell 把本輪起點注入快照）（Q-226）。含部分城市發布、發布收據的各種情境（重複內容仍算發布／別人改到 registry 或還原舊檔都會讓收據對不上／版本不隨時間改變／收據被刪或中途消失）、**真正跑一次 `commit_registry_with_deaths()`** 確認正式流程會發收據、「發布完成之後才出錯」不計入連續輪數、被殺掉的那一輪健檢當下就看得到、歷史降級紀錄、週報 PDF 的卡片與兩段告警標題與 ClickUp 摘要、真正跑一次 `save_snapshot()` 看落在磁碟上的那份 JSON，以及「假的 python3 實際跑一次 shell 片段」證明環境變數真的傳進去（快照與週報兩行都驗） | 111 | tmp_path, monkeypatch, subprocess |
 | `test_alert_state.py`／`test_notify_mention.py`／`test_health_check_dedup.py` | 告警去重/升級、送達才落狀態、namespace 分離、mention payload（PR #79） | 23 | tmp_path |
 | `test_budget.py`／`test_check_parse_backlog.py`／`test_process_single_pdf_classification.py`／`test_upload_response_classification.py` | 預算守門（預留/退還/跨日/POST 前守門/8 子程序併發/重推與上傳共用日額度）、解析積壓與預算檢查、回應分類（PR #80） | 40+ | tmp_path, subprocess |
 | `test_list_parse_completeness.py` | 清單 PDF 部分抽頁：空白頁／拋例外都標成不完整（其餘頁照用）、指紋不覆寫基線也不報移除、沒有基線時 fail-closed、恢復不算變更、health_check 報 error、送通知不會讓告警靜默、production 接線把完整性傳到指紋 | 12 | tmp_path |

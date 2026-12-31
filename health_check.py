@@ -739,16 +739,20 @@ def _match_failure_streak(result_base=None, current_version=None):
     已經前進，產生端算出連續 3 輪，這裡卻回 `(0, None, None)`——早上的健檢照樣
     綠燈。部分發布不可以作廢已經記下來的失敗。
     """
-    from geobingan_sync import step_results
+    from geobingan_sync import match_ledger, step_results
     path = step_results.path_for(step_results.MATCH, result_base)
     if not os.path.exists(path):
         return 0, None, None
     data = step_results.read_carryover(step_results.MATCH, base=result_base)
-    fails = data.get('consecutive_failures') if isinstance(data, dict) else None
-    if not isinstance(fails, int) or isinstance(fails, bool) or fails < 0:
+    raw = data.get('consecutive_failures') if isinstance(data, dict) else None
+    if not isinstance(raw, int) or isinstance(raw, bool) or raw < 0:
         return 0, None, '結果檔讀不出連續失敗次數'
-    if data.get('registry_version') != current_version and data.get('ok'):
-        return 0, None, None
+    # 🔴 第四輪外部審查的第 9 項：這裡原本自己實作一次「版本對不上就不採信」，
+    # 於是和產生端各說各話——**被看門狗殺掉的那一輪**（pending ＋ 死掉的 PID）
+    # 產生端算 2 輪、這裡算 1 輪，健檢要等到下一輪開始才看得到；如果沒有下一輪，
+    # 那則告警永遠不會出現。現在直接呼叫帳本自己的判定（`concluded_failures`
+    # **只讀不寫**，不會動到任何檔案），四個判定者共用同一份規則。
+    fails = match_ledger.LEDGER.concluded_failures(data, current_version)
     return fails, (data.get('reason') or '原因未記錄'), None
 
 
@@ -785,27 +789,33 @@ def check_name_registry(registry_path=None, result_base=None):
                          '請跑 python3 -m geobingan_sync.steps.match_permits')
 
     named_part = f'、其中 {named} 筆有名稱' if isinstance(named, int) else ''
-    if version is None:
-        # 還沒有任何發布紀錄（收據不存在）。**不出聲**——同「結果檔不存在 →
-        # 不出聲」：新機器、新分支，或這套收據剛上線、步驟 2.5 還沒成功發布過
-        # 一次，都會長這樣，拿它當失敗等於一上線就紅。
-        return 'ok', (f'registry {permits} 筆{named_part}（還沒有發布紀錄，'
-                      '步驟 2.5 下次成功發布後才開始算「連續幾輪沒更新」）')
-    if not isinstance(version, str):
-        # 收據在、但讀不出來＝絕對判準這段期間不作數，要講出來而不是當作正常。
-        return 'warning', (f'registry {permits} 筆{named_part}，'
-                           '但發布收據讀不出來——「連續幾輪沒更新」這條判準'
-                           '在它恢復可讀之前不作數')
     # 版本是收據的身分（給機器比對相等用），人要看的日期另外取——那個值只進
     # 訊息，不參與任何判斷（見 permit_registry.last_rebuilt）。
     rebuilt = permit_registry.last_rebuilt(registry_path)
     when = f'{rebuilt:%Y-%m-%d} 發布、' if rebuilt else ''
     base = f'registry {when}{permits} 筆{named_part}'
 
+    # 🔴 第四輪外部審查的第 1 項：**先算連續輪數，再談版本。**
+    # 原本「收據不存在就安靜」那一條排在讀計數之前，於是這套上線後只要步驟 2.5
+    # 一直失敗（從來沒成功發布過、所以沒有收據），帳本明明記著 1、2、3 輪，健檢
+    # 卻直接回綠燈——12-31 那次事故可以在部署之後原封不動地繼續下去。已經記下來
+    # 的失敗是產生端自己寫的證據，不需要收據也成立。
     fails, fail_reason, counter_problem = _match_failure_streak(
         result_base, current_version=version)
     if counter_problem:
         return 'warning', f'{base}，但{counter_problem}——這條判準這一輪不作數'
+    if version is None and fails < MATCH_FAIL_WARN:
+        # 還沒有任何發布紀錄，而且也沒有累積到要出聲的失敗。**不出聲**——同
+        # 「結果檔不存在 → 不出聲」：新機器、新分支，或這套剛上線、步驟 2.5 還沒
+        # 成功發布過一次，都會長這樣，拿它當失敗等於一上線就紅。
+        return 'ok', (f'{base}（還沒有發布紀錄，'
+                      '步驟 2.5 下次成功發布後才開始算「連續幾輪沒更新」）')
+    if version is not None and not isinstance(version, str) \
+            and fails < MATCH_FAIL_WARN:
+        # 收據在、但讀不出來或和 registry 對不上＝這條判準不作數，要講出來。
+        return 'warning', (f'{base}，但發布收據讀不出來、或它認證的不是現在這份'
+                           ' registry——「連續幾輪沒更新」這條判準在它恢復一致'
+                           '之前不作數')
     if fails >= MATCH_FAIL_ERROR:
         return 'error', (f'{base}，步驟 2.5 已連續 {fails} 輪沒更新 registry'
                          f'（最近原因：{fail_reason}）'

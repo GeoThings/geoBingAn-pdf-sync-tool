@@ -11,6 +11,7 @@
 **不該為了讀一個 JSON 而去相依 Google 用戶端與 .env**——那等於讓安全網跟著最重
 的那條線一起倒。這裡只有 `json`。
 """
+import hashlib
 import json
 import os
 from datetime import datetime
@@ -81,6 +82,11 @@ def write_receipt(registry_path: str = None, permits=None, now=None, run=None):
     data = {
         'seq': seq + 1,
         'published_at': (now or datetime.now()).isoformat(),
+        # 收據要**綁在它所認證的那份 registry 上**（🔴 第四輪外部審查的第 3 項）：
+        # 否則還原一份舊 registry、留著新收據，或把別的環境的收據複製過來，都會讓
+        # 舊資料頂著一個當期的發布紀錄亮綠燈。摘要只用來驗證綁定，不拿來當「有沒有
+        # 發布過」的判準——那是前一版（內容指紋）踩過的坑。
+        'registry_digest': digest(registry_path),
         'pid': os.getpid(),
         # 哪一輪發布的（shell 注入的本輪起點）。只作記錄，判準不看它——它在手動
         # 執行時本來就沒有。
@@ -96,6 +102,19 @@ def write_receipt(registry_path: str = None, permits=None, now=None, run=None):
         json.dump(data, f, indent=2, ensure_ascii=False)
     os.replace(tmp, path)
     return data
+
+
+def digest(path: str = None):
+    """registry 內容的摘要。**只用來把收據綁在產物上**，不當發布判準。"""
+    data, state = _load(path)
+    if state != 'ok':
+        return None
+    try:
+        blob = json.dumps(data, sort_keys=True, ensure_ascii=False,
+                          separators=(',', ':')).encode('utf-8')
+    except (TypeError, ValueError):                                 # noqa: BLE001
+        return None
+    return hashlib.sha256(blob).hexdigest()[:16]
 
 
 def version(path: str = None):
@@ -121,6 +140,14 @@ def version(path: str = None):
     if not isinstance(seq, int) or isinstance(seq, bool) \
             or not isinstance(at, str) or not at.strip():
         return UNKNOWN_VERSION        # 收據在、但內容不可用
+    # 綁定檢查：收據認證的是哪一份 registry。對不上就是「證據不可信」，不是
+    # 「沒有發布過」也不是「發布過」——回 UNKNOWN，讓判準在它恢復一致之前不作數
+    # （🔴 第四輪外部審查的第 3 項）。還原舊 registry、複製別處的收據，以及別的
+    # 工具改到 registry，都會落在這裡。
+    stamped = data.get('registry_digest')
+    if isinstance(stamped, str) and stamped:
+        if digest(path) != stamped:
+            return UNKNOWN_VERSION
     return f'{seq}@{at.strip()}'
 
 

@@ -175,7 +175,7 @@ class RoundLedger:
         fails = prev.get('consecutive_failures')
         if not isinstance(fails, int) or isinstance(fails, bool) or fails < 0:
             fails = 0
-        if (prev and version is not UNKNOWN_VERSION
+        if (prev and isinstance(version, str) and version
                 and not prev.get(self.known_field, True)
                 # 🔴 第二輪外部審查的第 3 項：這條 `return 0` 排在「回頭認定被殺掉
                 # 那一輪」和 `zero_requires_ok` 之前，所以對產物由多次寫入組成的
@@ -198,7 +198,7 @@ class RoundLedger:
             return 0
         if prev.get('pending') and round_is_over(prev):
             fails += 1
-        version_moved = (prev and version is not UNKNOWN_VERSION
+        version_moved = (prev and isinstance(version, str) and version
                          and prev.get(self.known_field, True)
                          and prev.get(self.version_field) != version)
         # 🔴 第一輪外部審查（Q-226）：`zero_requires_ok` 的步驟在這裡也要收緊，
@@ -270,7 +270,7 @@ class RoundLedger:
 
     def conclude(self, ok: bool, reason=None, began_with: int = None,
                  extra: dict = None, base: str = None, now=None,
-                 version_source=None) -> dict:
+                 version_source=None, published_all: bool = False) -> dict:
         """收尾：把這一輪的結論寫下來。**判準是「產物這一輪有沒有前進」。**
 
         四條分支，刻意分開（🔴 第三輪審查的第 4 項：原本 `ok=True` 會無條件
@@ -294,7 +294,12 @@ class RoundLedger:
         if began_with is None:
             began_with = self.concluded_failures(prev, version)
 
-        confirmed = (version is not UNKNOWN_VERSION and began_known
+        # 🔴 第四輪外部審查的第 2 項：**`None` 不是一個發布身分。**
+        # 原本只排除 UNKNOWN，於是「收據（或產物）在這一輪中途不見了」會讓
+        # `None != 舊版本` 成立而被當成「發布了新版本」——計數歸零、`republished`
+        # 寫成 True、快照說這輪是新的，而其實連證據都沒有了。證據消失是證據消失。
+        has_identity = isinstance(version, str) and bool(version)
+        confirmed = (has_identity and began_known
                      and version != began_version
                      # 見 `zero_requires_ok`：產物由多次寫入組成時，版本前進只能
                      # 證明「有一部分發布了」，不能證明這一輪完成了。
@@ -302,9 +307,15 @@ class RoundLedger:
         # 🔴 第七輪外部審查：沒有基準可比的時候，原本連「這一步自己說成功了、而且
         # 現在讀得到版本」都不歸零——於是一個**真的產出了新版本**的輪次會被寫成
         # 「連續 2 輪沒更新」，健檢對著一份剛更新的產物報假告警。
-        unverifiable_success = (ok and version is not UNKNOWN_VERSION
-                                and not began_known)
-        if confirmed or unverifiable_success:
+        unverifiable_success = (ok and has_identity and not began_known)
+        # 🔴 第四輪外部審查的第 5 項：**「發布完之後才出錯」不是「沒更新」。**
+        # `build_registry()` 在原子提交 registry（和收據）之後還會寫 URL 404 的
+        # CSV；那個檔案寫不出來時整步拋例外，於是一輪**確實把 registry 全部更新
+        # 完**的執行被記成失敗，連三輪就報「registry 連續 3 輪沒更新」——對著一份
+        # 每輪都在更新的產物告警。呼叫端確認「所有要跑的城市都發布過了」時用
+        # `published_all=True` 告訴帳本：這一輪的產物是新的，錯在別的地方。
+        published_complete = bool(published_all) and has_identity
+        if confirmed or unverifiable_success or published_complete:
             fails = 0
         elif ok:
             fails = began_with        # 自稱成功卻沒有確認到新版本：不加也不歸零
@@ -313,4 +324,5 @@ class RoundLedger:
         value, known = self.resolve_version(version, prev)
         return self.write(ok=ok, reason=reason, fails=fails, base=base, now=now,
                           version=value, version_known=known, extra=extra,
-                          republished=bool(confirmed or unverifiable_success))
+                          republished=bool(confirmed or unverifiable_success
+                                           or published_complete))
