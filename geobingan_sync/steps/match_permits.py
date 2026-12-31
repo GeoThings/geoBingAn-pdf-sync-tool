@@ -47,6 +47,24 @@ ALERT_CSV = './state/alert_data.csv'
 SERVICE_ACCOUNT_FILE = os.environ.get('GOOGLE_CREDENTIALS', './credentials.json')
 
 
+class SourceIncomplete(RuntimeError):
+    """有來源沒有完整取得，所以這一輪不可以發布（Q-232）。
+
+    為什麼要擋在發布之前：`build_registry()` 每一輪會**無條件清掉每筆的
+    `live_alerts`**（見那段的註解：避免殘留錯誤匹配），再用這次抓到的資料重填。
+    所以來源 6 只要回空字典，產物就會被改寫成「全部建案都沒有告警」，而讀它的有
+    三處——週報的 🔴 行動值／⚠️ 警戒值、步驟 3 的監測追蹤報告、快照的監測警戒。
+    名稱（來源 4）與橋樑（來源 5）同理，合併優先序本來就假設三個來源都在。
+
+    也就是說「某個來源整個沒取到」不是少一點資料，是**把『未取得』寫成 0**——
+    這個專案最常犯的那一類錯，而且落在最不能錯的欄位上。擋下來之後，registry 會
+    維持上一輪那份「由完整來源建出來的」資料，步驟 2.5 記一次失敗，四個出口
+    （健檢、執行摘要、`degraded_steps`、快照趨勢）照 `pdf-sync/Z-1231-1` 各說一次。
+
+    沿用 `pdf-sync/Z-1023-1` 的同一個判斷：量不到的不記成 0，改成讓這一步失敗。
+    """
+
+
 def get_api_token():
     global JWT_TOKEN
     token, was_refreshed, new_refresh = get_valid_token(JWT_TOKEN, REFRESH_TOKEN, GEOBINGAN_REFRESH_URL)
@@ -515,13 +533,18 @@ def fetch_drive_pdf_names(drive_service) -> Tuple[Dict[str, dict], bool]:
 
 
 # ==================== 來源 4: API construction-projects ====================
-def fetch_api_projects() -> list:
-    """從 API 取得所有 construction-projects"""
+def fetch_api_projects() -> Tuple[list, Optional[str]]:
+    """從 API 取得所有 construction-projects。
+
+    回 `(專案清單, 問題)`；問題是 `None` 代表**這一輪完整取得**。分頁中途碰到非 200
+    會停在那裡，拿到的是「前幾頁」——回報出去，不要讓呼叫端以為那就是全部（Q-232）。
+    """
     print("🌐 來源 4: API construction-projects...")
     token = get_api_token()
     headers = {'Authorization': f'Bearer {token}', 'X-Current-Group': GROUP_ID}
 
     all_projects = []
+    problem = None
     page = 1
     while True:
         r = _session.get(
@@ -529,6 +552,8 @@ def fetch_api_projects() -> list:
             headers=headers, timeout=15
         )
         if r.status_code != 200:
+            problem = f'HTTP {r.status_code}（停在第 {page} 頁）'
+            print(f"  ⚠️ {problem}")
             break
         data = r.json()
         all_projects.extend(data.get('results', []))
@@ -537,18 +562,22 @@ def fetch_api_projects() -> list:
         page += 1
 
     print(f"  {len(all_projects)} 筆")
-    return all_projects
+    return all_projects, problem
 
 
 # ==================== 來源 5: API reports (橋樑) ====================
-def fetch_api_report_categories() -> Dict[str, str]:
-    """從 API reports 的 file_name 建立 category → permit 的橋樑"""
+def fetch_api_report_categories() -> Tuple[Dict[str, str], Optional[str]]:
+    """從 API reports 的 file_name 建立 category → permit 的橋樑。
+
+    回 `(橋樑, 問題)`；問題是 `None` 代表這一輪完整取得（Q-232）。
+    """
     print("📡 來源 5: API construction-reports（建立橋樑）...")
     token = get_api_token()
     headers = {'Authorization': f'Bearer {token}'}
 
     # 分頁取得所有 reports
     all_reports = []
+    problem = None
     page = 1
     auth_retries = 0
     while True:
@@ -559,13 +588,16 @@ def fetch_api_report_categories() -> Dict[str, str]:
         if r.status_code == 401:
             auth_retries += 1
             if auth_retries > 2:
-                print("  ❌ 401 重試超過上限，停止")
+                problem = f'401 重試超過上限（停在第 {page} 頁）'
+                print(f"  ❌ {problem}")
                 break
             token = get_api_token()
             headers = {'Authorization': f'Bearer {token}'}
             continue
         auth_retries = 0
         if r.status_code != 200:
+            problem = f'HTTP {r.status_code}（停在第 {page} 頁）'
+            print(f"  ⚠️ {problem}")
             break
         data = r.json()
         results = data.get('results', [])
@@ -589,12 +621,19 @@ def fetch_api_report_categories() -> Dict[str, str]:
             permit_from_reports[fn] = normalize_permit(m.group(1))
 
     print(f"  {len(permit_from_reports)} 個可對應建照")
-    return permit_from_reports
+    return permit_from_reports, problem
 
 
 # ==================== 來源 6: API construction-alerts（即時） ====================
-def fetch_live_alerts() -> Dict[str, list]:
-    """從 API 取得即時警示資料（取代靜態 alert_data.csv）"""
+def fetch_live_alerts() -> Tuple[Dict[str, list], Optional[str]]:
+    """從 API 取得即時警示資料（取代靜態 alert_data.csv）。
+
+    回 `(依建案分組的警示, 問題)`；問題是 `None` 代表這一輪完整取得。
+
+    這一個最要緊：`build_registry()` 每輪會先清掉每筆的 `live_alerts` 再重填，所以
+    這裡回空字典等於把「沒取到」寫成「沒有告警」（Q-232）。原本 `except` 之後就
+    `return {}`，連呼叫端都不知道發生過事。
+    """
     print("🚨 來源 6: API construction-alerts（即時）...")
     token = get_api_token()
     headers = {'Authorization': f'Bearer {token}', 'X-Current-Group': GROUP_ID}
@@ -606,7 +645,7 @@ def fetch_live_alerts() -> Dict[str, list]:
         )
         if r.status_code != 200:
             print(f"  API 錯誤: {r.status_code}")
-            return {}
+            return {}, f'HTTP {r.status_code}'
 
         data = r.json()
         summary = data.get('summary', {})
@@ -630,11 +669,11 @@ def fetch_live_alerts() -> Dict[str, list]:
                     'sensor': alert.get('sensor', ''),
                 })
 
-        return by_project
+        return by_project, None
 
-    except Exception as e:
+    except Exception as e:                                          # noqa: BLE001
         print(f"  錯誤: {e}")
-        return {}
+        return {}, f'{type(e).__name__}: {e}'
 
 
 # ==================== 主程式：交叉比對 ====================
@@ -666,9 +705,24 @@ def build_registry(city: dict = None):
     drive_names, drive_scan_complete = fetch_drive_pdf_names(drive_service)
     # 份數看 drive_names（每案都有），名稱只看 drive_named（有抽到名字的）
     drive_named = named_only(drive_names)
-    api_projects = fetch_api_projects()
-    report_permits = fetch_api_report_categories()
-    live_alerts = fetch_live_alerts()
+    api_projects, projects_problem = fetch_api_projects()
+    report_permits, reports_problem = fetch_api_report_categories()
+    live_alerts, alerts_problem = fetch_live_alerts()
+
+    # 🔴 Q-232：**有來源沒取完整就不要發布。**這裡是最後一個「還沒動到產物」的
+    # 位置——六個來源都抓完、任何寫檔都還沒發生。理由見 `SourceIncomplete`。
+    incomplete = [f'來源 4（API construction-projects）：{projects_problem}'
+                  if projects_problem else None,
+                  f'來源 5（API construction-reports）：{reports_problem}'
+                  if reports_problem else None,
+                  f'來源 6（API construction-alerts）：{alerts_problem}'
+                  if alerts_problem else None]
+    incomplete = [x for x in incomplete if x]
+    if incomplete:
+        raise SourceIncomplete(
+            '；'.join(incomplete)
+            + f'。這一輪不發布 registry（保留上一輪那份 {len(registry)} 筆的完整資料），'
+              '因為重建會把每筆的 live_alerts 清掉重填，沒取到就會變成「沒有告警」')
 
     # 建立 API project 關鍵字索引（用於模糊匹配，去重相似名稱）
     api_project_index = {}  # keyword → project info

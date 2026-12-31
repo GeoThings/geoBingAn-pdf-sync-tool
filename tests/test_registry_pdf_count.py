@@ -196,9 +196,9 @@ def _build(monkeypatch, registry, scan, complete=True, gov=None):
     monkeypatch.setattr(mp, 'fetch_source_folder_names',
                         lambda gov, svc, prior_registry=None: ({}, {}, '2026-10-14T10:00:00'))
     monkeypatch.setattr(mp, 'fetch_drive_pdf_names', lambda svc: (scan, complete))
-    monkeypatch.setattr(mp, 'fetch_api_projects', lambda: [])
-    monkeypatch.setattr(mp, 'fetch_api_report_categories', lambda: {})
-    monkeypatch.setattr(mp, 'fetch_live_alerts', lambda: {})
+    monkeypatch.setattr(mp, 'fetch_api_projects', lambda: ([], None))
+    monkeypatch.setattr(mp, 'fetch_api_report_categories', lambda: ({}, None))
+    monkeypatch.setattr(mp, 'fetch_live_alerts', lambda: ({}, None))
     monkeypatch.setattr(mp, '_write_url_404_csv',
                         lambda reg, gov_permits=frozenset(), **k: None)
     monkeypatch.setattr(mp, 'commit_registry_with_deaths',

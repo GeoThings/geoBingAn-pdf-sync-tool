@@ -153,9 +153,9 @@ def test_the_writer_passes_the_current_list_through(monkeypatch, tmp_path):
     monkeypatch.setattr(mp, 'fetch_source_folder_names',
                         lambda gov, svc, prior_registry=None: ({}, {}, '2026-10-14T10:00:00'))
     monkeypatch.setattr(mp, 'fetch_drive_pdf_names', lambda svc: ({}, True))
-    monkeypatch.setattr(mp, 'fetch_api_projects', lambda: [])
-    monkeypatch.setattr(mp, 'fetch_api_report_categories', lambda: {})
-    monkeypatch.setattr(mp, 'fetch_live_alerts', lambda: {})
+    monkeypatch.setattr(mp, 'fetch_api_projects', lambda: ([], None))
+    monkeypatch.setattr(mp, 'fetch_api_report_categories', lambda: ({}, None))
+    monkeypatch.setattr(mp, 'fetch_live_alerts', lambda: ({}, None))
     monkeypatch.setattr(mp, 'commit_registry_with_deaths', lambda reg, prior, **k: None)
     mp.build_registry()
     assert seen['gov'] == {'A建字第0001號', 'B建字第0002號'}, (
@@ -193,9 +193,9 @@ def _run_build(monkeypatch, registry, gov, in_list, complete=True):
     monkeypatch.setattr(mp, 'fetch_source_folder_names',
                         lambda g, svc, prior_registry=None: ({}, {}, '2026-10-14T10:00:00'))
     monkeypatch.setattr(mp, 'fetch_drive_pdf_names', lambda svc: ({}, True))
-    monkeypatch.setattr(mp, 'fetch_api_projects', lambda: [])
-    monkeypatch.setattr(mp, 'fetch_api_report_categories', lambda: {})
-    monkeypatch.setattr(mp, 'fetch_live_alerts', lambda: {})
+    monkeypatch.setattr(mp, 'fetch_api_projects', lambda: ([], None))
+    monkeypatch.setattr(mp, 'fetch_api_report_categories', lambda: ({}, None))
+    monkeypatch.setattr(mp, 'fetch_live_alerts', lambda: ({}, None))
     monkeypatch.setattr(mp, 'commit_registry_with_deaths', lambda reg, prior, **k: None)
     mp.build_registry()
     return seen['rows']
