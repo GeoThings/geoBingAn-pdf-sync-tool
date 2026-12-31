@@ -74,6 +74,22 @@ def reg_path(monkeypatch, tmp_path):
     return p
 
 
+def _ver(path):
+    """問 production 要這份檔案的版本。
+
+    版本是內容指紋，所以測試裡**不抄第二份演算法**——抄了就會各自漂開，而漂開
+    的那天測試還是綠的。
+    """
+    return permit_registry.version(str(path))
+
+
+def _ver_of(tmp_path, stamp, **kw):
+    """某一份內容（不一定在磁碟上那份）的版本：寫出來再問 production。"""
+    scratch = tmp_path / '_scratch_registry.json'
+    scratch.write_text(json.dumps(_registry(stamp, **kw)), encoding='utf-8')
+    return permit_registry.version(str(scratch))
+
+
 def _write_result(base, **fields):
     """直接擺一份結果檔（模擬上一輪留下的帳）。"""
     payload = {'ok': False, 'pending': False, 'consecutive_failures': 0,
@@ -105,50 +121,96 @@ class TestTheRegistryVersion:
         reg_path.write_text('[]', encoding='utf-8')
         assert permit_registry.version(str(reg_path)) is step_round.UNKNOWN_VERSION
 
-    def test_entries_without_a_stamp_are_unknown_not_absent(self, reg_path):
-        """舊格式（沒有 `updated_at`）是「問不出版本」，不是「沒有版本」。
+    def test_an_old_format_registry_still_has_a_version(self, reg_path):
+        """沒有 `updated_at` 的舊格式也問得出版本——內容指紋不挑 schema。
 
-        壓成 `None` 的話，升級那一刻會被當成版本變動而把累積的失敗次數歸零。
+        （前一版拿 `max(updated_at)` 時，這種檔案只能回「問不出版本」，整段
+        期間的絕對判準都不作數。）
         """
         reg_path.write_text(json.dumps({'114建字第0001號': {'name': 'x'}}),
                             encoding='utf-8')
-        assert permit_registry.version(str(reg_path)) is step_round.UNKNOWN_VERSION
+        assert isinstance(permit_registry.version(str(reg_path)), str)
 
-    def test_the_version_is_the_newest_stamp(self, reg_path):
+    def test_the_version_follows_the_content(self, reg_path):
+        reg_path.write_text(json.dumps(_registry(V1)), encoding='utf-8')
+        v1 = permit_registry.version(str(reg_path))
+        reg_path.write_text(json.dumps(_registry(V2)), encoding='utf-8')
+        assert permit_registry.version(str(reg_path)) != v1
+        # 寫回同樣的內容＝同一版（指紋只看位元組）
+        reg_path.write_text(json.dumps(_registry(V1)), encoding='utf-8')
+        assert permit_registry.version(str(reg_path)) == v1
+
+    def test_the_version_does_not_change_merely_because_time_passes(
+            self, reg_path, monkeypatch):
+        """🔴 第二輪外部審查的第 2 項：**我第一輪的修法換來了更糟的毛病。**
+
+        第一版拿 `max(updated_at)` 會被一筆未來的戳記釘死；我改成「排除未來的
+        戳記」，於是版本變成時間的函數——registry 一個字都沒動，10:00 讀到 V1、
+        11:00 就讀到那筆 10:30 的戳記。光是等時間過去就看起來「發布了新版本」，
+        一筆記著舊版本的失敗帳突然對不上，健檢在沒有任何重建發生的情況下轉綠。
+        假告警很傷，**假平安更傷**。
+        """
+        import geobingan_sync.permit_registry as m
         data = _registry(V1)
-        data['114建字第9999號'] = {'name': 'y', 'updated_at': V2}
+        data['114建字第9999號'] = {'name': 'z',
+                                 'updated_at': '2026-12-31T10:30:00.000000'}
         reg_path.write_text(json.dumps(data), encoding='utf-8')
-        assert permit_registry.version(str(reg_path)) == V2
+
+        class _Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 12, 31, 10, 0)
+        monkeypatch.setattr(m, 'datetime', _Clock)
+        at_ten = permit_registry.version(str(reg_path))
+
+        class _Later(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 12, 31, 11, 0)
+        monkeypatch.setattr(m, 'datetime', _Later)
+        assert permit_registry.version(str(reg_path)) == at_ten
 
     def test_a_future_stamp_does_not_pin_the_version(self, reg_path):
-        """🔴 第一輪外部審查的第 3 項：留存 entry 帶著未來的戳記會把 max() 釘死。
+        """🔴 第一輪外部審查的第 3 項：留存 entry 帶著未來的戳記。
 
-        `build_registry()` 只刷新這一輪走訪到的建案，沒走訪到的保留原值。所以
-        一筆時鐘跑太快時寫下的戳記會讓之後每一次**成功**重建版本都不動，健檢
-        對著一份剛重建好的 registry 報「連續 N 輪沒更新」。
+        `build_registry()` 只刷新這一輪走訪到的建案，沒走訪到的保留原值。拿
+        `max(updated_at)` 當版本時，一筆時鐘跑太快寫下的戳記會讓之後每一次
+        **成功**重建版本都不動，健檢對著剛重建好的 registry 報「連續 N 輪沒更新」。
+        指紋不看戳記大小，所以重建一定看得出前進。
         """
         data = _registry(V1)
         data['114建字第9999號'] = {'name': 'z', 'updated_at': '2099-01-01T00:00:00'}
         reg_path.write_text(json.dumps(data), encoding='utf-8')
-        assert permit_registry.version(str(reg_path), now=NOW) == V1
-        # 重建之後版本要看得出前進（修正前兩次都回 2099-01-01T00:00:00）
+        pinned = permit_registry.version(str(reg_path))
         data.update(_registry(V2))
         reg_path.write_text(json.dumps(data), encoding='utf-8')
-        assert permit_registry.version(str(reg_path), now=NOW) == V2
-
-    def test_only_future_stamps_is_unknown_not_absent(self, reg_path):
-        """全部都在未來＝這些值不可信＝問不出版本（壓成 None 會洗掉計數）。"""
-        reg_path.write_text(json.dumps(_registry('2099-01-01T00:00:00')),
-                            encoding='utf-8')
-        assert permit_registry.version(str(reg_path), now=NOW) \
-            is step_round.UNKNOWN_VERSION
+        assert permit_registry.version(str(reg_path)) != pinned
 
     def test_the_version_does_not_come_from_the_file_mtime(self, reg_path):
         """改 mtime 不可以改變版本——別的程式碰同一個檔、校時、備份還原都會動 mtime。"""
         reg_path.write_text(json.dumps(_registry(V1)), encoding='utf-8')
         before = permit_registry.version(str(reg_path))
         os.utime(str(reg_path), (0, 0))
-        assert permit_registry.version(str(reg_path)) == before == V1
+        assert permit_registry.version(str(reg_path)) == before
+
+    def test_the_displayed_rebuild_time_rejects_bad_and_future_stamps(
+            self, reg_path):
+        """🔴 第二輪外部審查的第 4 項：只給人看的那個日期要真的解析。
+
+        字面比大小會收下不合法的（`09:99:99`）與其實在未來的帶時區值。這個值
+        不參與判斷，但它會印在健檢訊息裡，印錯一樣會誤導讀的人。
+        """
+        data = _registry(V1)
+        data['bad'] = {'name': 'x', 'updated_at': '2026-12-31T09:99:99'}
+        data['future'] = {'name': 'y', 'updated_at': '2099-01-01T00:00:00'}
+        reg_path.write_text(json.dumps(data), encoding='utf-8')
+        rebuilt = permit_registry.last_rebuilt(str(reg_path), now=NOW)
+        assert rebuilt == datetime(2026, 12, 29, 10, 14, 18, 604781)
+
+    def test_the_displayed_rebuild_time_is_none_when_unknowable(self, reg_path):
+        reg_path.write_text(json.dumps({'114建字第0001號': {'name': 'x'}}),
+                            encoding='utf-8')
+        assert permit_registry.last_rebuilt(str(reg_path), now=NOW) is None
 
 
 class TestTheStatsSayUnavailableNotZero:
@@ -211,7 +273,8 @@ class TestTheCounterCountsRounds:
     def test_a_failure_adds_one(self, reg_path, tmp_path):
         from geobingan_sync.steps import match_permits
         reg_path.write_text(json.dumps(_registry(V1)), encoding='utf-8')
-        _write_result(tmp_path, consecutive_failures=1, registry_version=V1)
+        _write_result(tmp_path, consecutive_failures=1,
+                      registry_version=_ver(reg_path))
         out = match_permits.record_result(False, reason='ReadTimeout',
                                          began_with=1, base=str(tmp_path),
                                          registry_path=str(reg_path))
@@ -223,11 +286,12 @@ class TestTheCounterCountsRounds:
         """版本從 V1 變成 V2＝中間真的重建過＝連續斷掉。"""
         from geobingan_sync.steps import match_permits
         reg_path.write_text(json.dumps(_registry(V2)), encoding='utf-8')
-        _write_result(tmp_path, consecutive_failures=2, registry_version=V1)
+        _write_result(tmp_path, consecutive_failures=2,
+                      registry_version=_ver_of(tmp_path, V1))
         out = match_permits.record_result(True, began_with=2, base=str(tmp_path),
                                          registry_path=str(reg_path))
         assert out['consecutive_failures'] == 0
-        assert out['registry_version'] == V2
+        assert out['registry_version'] == _ver(reg_path)
 
     def test_a_self_claimed_success_without_a_new_version_keeps_the_count(
             self, reg_path, tmp_path):
@@ -237,7 +301,8 @@ class TestTheCounterCountsRounds:
         """
         from geobingan_sync.steps import match_permits
         reg_path.write_text(json.dumps(_registry(V1)), encoding='utf-8')
-        _write_result(tmp_path, consecutive_failures=2, registry_version=V1)
+        _write_result(tmp_path, consecutive_failures=2,
+                      registry_version=_ver(reg_path))
         out = match_permits.record_result(True, began_with=2, base=str(tmp_path),
                                          registry_path=str(reg_path))
         assert out['consecutive_failures'] == 2
@@ -246,20 +311,22 @@ class TestTheCounterCountsRounds:
                                                           tmp_path):
         """🔴 第三輪審查那條的另一半：讀不到版本是「不知道」，不是「變了」。"""
         from geobingan_sync.steps import match_permits
+        kept = _ver_of(tmp_path, V1)
         reg_path.write_text('{"a": ', encoding='utf-8')
-        _write_result(tmp_path, consecutive_failures=2, registry_version=V1)
+        _write_result(tmp_path, consecutive_failures=2, registry_version=kept)
         out = match_permits.record_result(False, reason='boom', began_with=2,
                                          base=str(tmp_path),
                                          registry_path=str(reg_path))
         assert out['consecutive_failures'] == 3
-        assert out['registry_version'] == V1      # 沿用，不寫成 None
+        assert out['registry_version'] == kept    # 沿用，不寫成 None
         assert out['version_known'] is True
 
     def test_a_killed_round_is_counted_by_the_next_one(self, reg_path, tmp_path):
         """看門狗 SIGKILL：try/except 兩條出口都不會走，要由下一輪開頭回頭認定。"""
         from geobingan_sync.steps import match_permits
         reg_path.write_text(json.dumps(_registry(V1)), encoding='utf-8')
-        _write_result(tmp_path, consecutive_failures=1, registry_version=V1,
+        _write_result(tmp_path, consecutive_failures=1,
+                      registry_version=_ver(reg_path),
                       pending=True, pid=999999)   # 早就不存在的 PID
         out = match_permits.begin_round(base=str(tmp_path), now=NOW,
                                         registry_path=str(reg_path))
@@ -271,7 +338,8 @@ class TestTheCounterCountsRounds:
         """手動重跑不可以把**還在跑的**排程那一輪判成失敗（假告警比漏報更傷）。"""
         from geobingan_sync.steps import match_permits
         reg_path.write_text(json.dumps(_registry(V1)), encoding='utf-8')
-        _write_result(tmp_path, consecutive_failures=2, registry_version=V1,
+        _write_result(tmp_path, consecutive_failures=2,
+                      registry_version=_ver(reg_path),
                       pending=True, pid=os.getpid())   # 自己＝還在跑
         out = match_permits.begin_round(base=str(tmp_path), now=NOW,
                                         registry_path=str(reg_path))
@@ -315,7 +383,7 @@ class TestPartialCityPublication:
         assert match_permits.main([]) == 1
         data = step_results.read_carryover(step_results.MATCH, base=str(tmp_path))
         assert data['consecutive_failures'] == 1      # 修正前是 0
-        assert data['registry_version'] == V2
+        assert data['registry_version'] == _ver(reg_path)
 
     def test_it_keeps_adding_up_until_the_lamp_turns(self, monkeypatch, reg_path,
                                                      tmp_path):
@@ -342,7 +410,7 @@ class TestPartialCityPublication:
         data = step_results.read_carryover(step_results.MATCH, base=str(tmp_path))
         assert data['consecutive_failures'] == 2
         # 而且計數記的版本就是現在這一版，所以健檢會採信它
-        assert data['registry_version'] == V3
+        assert data['registry_version'] == _ver(reg_path)
         status, msg = health_check.check_name_registry(
             registry_path=str(reg_path), result_base=str(tmp_path))
         assert status == 'warning' and '連續 2 輪' in msg
@@ -352,11 +420,47 @@ class TestPartialCityPublication:
         """同一個洞在**下一輪開頭**也有：被看門狗殺掉前城市 A 已經存過檔。"""
         from geobingan_sync.steps import match_permits
         reg_path.write_text(json.dumps(_registry(V2)), encoding='utf-8')
-        _write_result(tmp_path, consecutive_failures=1, registry_version=V1,
+        _write_result(tmp_path, consecutive_failures=1,
+                      registry_version=_ver_of(tmp_path, V1),
                       pending=True, pid=999999, ok=False)
         out = match_permits.begin_round(base=str(tmp_path), now=NOW,
                                         registry_path=str(reg_path))
         assert out['consecutive_failures'] == 2      # 修正前是 0
+
+    def test_gaining_a_baseline_does_not_discard_recorded_failures(
+            self, reg_path, tmp_path):
+        """🔴 第二輪外部審查的第 3 項：「沒有基準」那條 return 0 排在最前面。
+
+        它排在「回頭認定被殺掉那一輪」和 `zero_requires_ok` 之前，所以對這種步驟
+        會把**明確記下來的失敗**也一起丟掉：部署後版本一開始讀不出來，累積了 2 輪
+        失敗，再一輪發布完城市 A 就被殺掉——下一輪開頭直接回 0，全部消失。
+        """
+        from geobingan_sync.steps import match_permits
+        reg_path.write_text(json.dumps(_registry(V2)), encoding='utf-8')
+        _write_result(tmp_path, consecutive_failures=2, registry_version=None,
+                      version_known=False, pending=True, pid=999999, ok=False)
+        out = match_permits.begin_round(base=str(tmp_path), now=NOW,
+                                        registry_path=str(reg_path))
+        assert out['consecutive_failures'] == 3      # 修正前是 0
+
+    def test_step_one_and_a_half_still_discards_an_unverifiable_streak(self):
+        """反向對照：步驟 1.5 的第七輪審查結論刻意不動。
+
+        那邊沒有基準時被終止的那一輪**也許其實已經成功了**（一次原子發布，無從
+        得知），沿用舊帳會對著一份剛更新的產物告警；這裡的步驟 2.5 則是逐城市
+        多次寫入，失敗是明確記下來的，不是無法確認。
+        """
+        from geobingan_sync.steps import match_permits, refresh_pdf_inventory
+        inv_prev = {'consecutive_failures': 2, 'scan_known': False,
+                    'inventory_scan': None, 'pending': True, 'pid': 999999,
+                    'ok': False}
+        assert refresh_pdf_inventory._LEDGER.concluded_failures(
+            inv_prev, '2026-12-31T10:07:00') == 0
+        match_prev = {'consecutive_failures': 2, 'version_known': False,
+                      'registry_version': None, 'pending': True, 'pid': 999999,
+                      'ok': False}
+        assert match_permits._LEDGER.concluded_failures(
+            match_prev, 'abc123def4567890') == 3
 
     def test_step_one_and_a_half_keeps_the_original_rule(self):
         """反向對照：步驟 1.5 的產物是**一次原子發布**，語意刻意不改。
@@ -423,7 +527,7 @@ class TestTheStepEntryPoint:
         assert data['ok'] is True
         assert data['consecutive_failures'] == 0
         assert data['permits'] == 4 and data['named'] == 3
-        assert data['registry_version'] == V2
+        assert data['registry_version'] == _ver(reg_path)
         assert 'registry 4 筆' in capsys.readouterr().out
 
     def test_the_round_is_marked_pending_before_the_work_starts(
@@ -493,8 +597,8 @@ class TestTheHealthCheckLamp:
 
     def test_two_rounds_warn(self, reg_path, tmp_path):
         self._ok_registry(reg_path)
-        _write_result(tmp_path, consecutive_failures=2, registry_version=V1,
-                      reason='ReadTimeout')
+        _write_result(tmp_path, consecutive_failures=2,
+                      registry_version=_ver(reg_path), reason='ReadTimeout')
         status, msg = health_check.check_name_registry(
             registry_path=str(reg_path), result_base=str(tmp_path))
         assert status == 'warning'
@@ -502,8 +606,8 @@ class TestTheHealthCheckLamp:
 
     def test_three_rounds_are_an_error(self, reg_path, tmp_path):
         self._ok_registry(reg_path)
-        _write_result(tmp_path, consecutive_failures=3, registry_version=V1,
-                      reason='ReadTimeout')
+        _write_result(tmp_path, consecutive_failures=3,
+                      registry_version=_ver(reg_path), reason='ReadTimeout')
         status, msg = health_check.check_name_registry(
             registry_path=str(reg_path), result_base=str(tmp_path))
         assert status == 'error'
@@ -512,31 +616,51 @@ class TestTheHealthCheckLamp:
     def test_one_round_is_still_green(self, reg_path, tmp_path):
         """12/31 那次是對方站台的一次抖動；單輪就告警只會製造雜訊。"""
         self._ok_registry(reg_path)
-        _write_result(tmp_path, consecutive_failures=1, registry_version=V1,
-                      reason='ReadTimeout')
+        _write_result(tmp_path, consecutive_failures=1,
+                      registry_version=_ver(reg_path), reason='ReadTimeout')
         status, _ = health_check.check_name_registry(
             registry_path=str(reg_path), result_base=str(tmp_path))
         assert status == 'ok'
 
-    def test_a_counter_about_another_version_is_not_evidence(self, reg_path,
-                                                             tmp_path):
-        """計數記的版本和現在的 registry 對不上＝中間重建過＝連續已斷，不該出聲。
+    def test_a_counter_from_a_successful_round_about_another_version_is_stale(
+            self, reg_path, tmp_path):
+        """帳自己說成功、而且版本對不上＝中間重建過＝連續已斷，不該出聲。
 
         這條擋的是最傷的那種假告警：訊息裡同時印著「registry 12-31 重建」和
         「連續 3 輪沒更新」，自相矛盾，讀的人會從此不信這盞燈。
         """
         self._ok_registry(reg_path, stamp=V2)
-        _write_result(tmp_path, consecutive_failures=3, registry_version=V1,
-                      reason='ReadTimeout')
+        _write_result(tmp_path, ok=True, consecutive_failures=3,
+                      registry_version=_ver_of(tmp_path, V1, permits=634,
+                                               named=512))
         status, msg = health_check.check_name_registry(
             registry_path=str(reg_path), result_base=str(tmp_path))
         assert status == 'ok'
         assert '連續' not in msg
 
+    def test_a_failed_counter_about_another_version_still_counts(
+            self, reg_path, tmp_path):
+        """🔴 第二輪外部審查的第 1 項：產生端收緊了，這一側原本整個被繞過。
+
+        城市 A 發布完、行程被殺掉時版本已經前進，產生端算出連續 3 輪，這裡卻
+        因為「版本對不上」回 0——早上的健檢照樣綠燈。部分發布不可以作廢已經
+        記下來的失敗，所以版本對不上只有在**那筆帳自己說成功**時才算復原。
+        """
+        self._ok_registry(reg_path, stamp=V2)
+        _write_result(tmp_path, ok=False, consecutive_failures=3,
+                      registry_version=_ver_of(tmp_path, V1, permits=634,
+                                               named=512),
+                      reason='ReadTimeout')
+        status, msg = health_check.check_name_registry(
+            registry_path=str(reg_path), result_base=str(tmp_path))
+        assert status == 'error'
+        assert '連續 3 輪' in msg
+
     def test_an_unreadable_counter_says_so(self, reg_path, tmp_path):
         """安全網自己壞掉要出聲，不可以摺成 0（未取得 ≠ 0）。"""
         self._ok_registry(reg_path)
-        _write_result(tmp_path, consecutive_failures='兩輪', registry_version=V1)
+        _write_result(tmp_path, consecutive_failures='兩輪',
+                      registry_version=_ver(reg_path))
         status, msg = health_check.check_name_registry(
             registry_path=str(reg_path), result_base=str(tmp_path))
         assert status == 'warning'
@@ -554,15 +678,19 @@ class TestTheHealthCheckLamp:
             registry_path=str(reg_path), result_base=str(tmp_path))
         assert status == 'error'
 
-    def test_a_registry_without_stamps_says_the_criterion_is_off(self, reg_path,
-                                                                 tmp_path):
-        """問不出版本＝絕對判準這段期間不作數，要講出來而不是靜靜地當正常。"""
+    def test_a_registry_without_stamps_still_works_but_omits_the_date(
+            self, reg_path, tmp_path):
+        """舊格式（沒有 updated_at）：判準照常，只是訊息裡沒有重建日期。
+
+        前一版拿 `max(updated_at)` 當版本時這種檔案只能回「問不出版本」，整段
+        期間的絕對判準都不作數；改成內容指紋之後判準不挑 schema。
+        """
         reg_path.write_text(json.dumps({'114建字第0001號': {'name': 'x'}}),
                             encoding='utf-8')
         status, msg = health_check.check_name_registry(
             registry_path=str(reg_path), result_base=str(tmp_path))
-        assert status == 'warning'
-        assert '問不出它的版本' in msg
+        assert status == 'ok'
+        assert '重建' not in msg and 'registry 1 筆' in msg
 
     def test_the_lamp_does_not_import_the_google_client(self):
         """健檢是安全網，不該為了讀一個 JSON 而相依 requests／google／dotenv。
@@ -799,16 +927,51 @@ class TestTheProductionWiring:
 
     SHELL = pathlib.Path(__file__).resolve().parent.parent / 'run_weekly_sync.sh'
 
-    def _snapshot_fragment(self):
-        """把快照那一行連同它的續行整段取出來。"""
+    def _fragment(self, marker):
+        """把某一行命令連同它的續行整段取出來。"""
         lines = self.SHELL.read_text(encoding='utf-8').splitlines()
-        idx = [i for i, l in enumerate(lines)
-               if 'steps.weekly_snapshot' in l and '--notify' in l]
-        assert len(idx) == 1, f'找到 {len(idx)} 行快照呼叫'
+        idx = [i for i, l in enumerate(lines) if marker in l]
+        assert len(idx) == 1, f'{marker} 找到 {len(idx)} 行'
         start = idx[0]
         while start > 0 and lines[start - 1].rstrip().endswith('\\'):
             start -= 1
         return '\n'.join(lines[start:idx[0] + 1])
+
+    def _snapshot_fragment(self):
+        return self._fragment('steps.weekly_snapshot')
+
+    def _probe(self, tmp_path, fragment, extra_env=None):
+        """用一個假的 python3 把收到的 SYNC_RUN_STARTED 寫出來。"""
+        import subprocess
+        bin_dir = tmp_path / 'bin'
+        bin_dir.mkdir(exist_ok=True)
+        probe = tmp_path / 'probe.txt'
+        fake = bin_dir / 'python3'
+        fake.write_text('#!/bin/sh\nprintf "%s" "${SYNC_RUN_STARTED-未設定}" '
+                        '> "$PROBE"\n', encoding='utf-8')
+        fake.chmod(0o755)
+        env = {'PATH': f'{bin_dir}:{os.environ.get("PATH", "")}',
+               'RUN_STARTED_ISO': '2026-12-31T10:00:06',
+               'LOG_FILE': str(tmp_path / 'log.txt'), 'PROBE': str(probe)}
+        env.update(extra_env or {})
+        # 原文照抽（要測的就是那幾行本身），只在它是 `if …; then` 的開頭時補上
+        # 空的主體與 fi，否則單獨拿出來語法不完整、整段不會執行。
+        if fragment.lstrip().startswith('if '):
+            fragment += '\n    :\nfi'
+        out = subprocess.run(['bash', '-c', fragment], env=env,
+                             cwd=str(tmp_path), capture_output=True, text=True,
+                             timeout=60)
+        return out, probe
+
+    def test_the_weekly_report_also_receives_the_round_boundary(self, tmp_path):
+        """🔴 第二輪外部審查的第 5 項：週報內部會**再呼叫一次** save_snapshot()。
+
+        沒有本輪起點的話，它會把前面那次記下來的 registry_fresh 覆寫成「不知道」
+        ——那一天的已知失敗狀態就此消失（週一才會發生，所以更難發現）。
+        """
+        frag = self._fragment('steps.generate_weekly_report')
+        out, probe = self._probe(tmp_path, frag)
+        assert probe.read_text(encoding='utf-8') == '2026-12-31T10:00:06', out.stderr
 
     def test_the_snapshot_really_receives_the_round_boundary(self, tmp_path):
         """🔴 第一輪外部審查：原本這條只檢查附近幾行裡有沒有那個變數名
@@ -862,6 +1025,53 @@ class TestTheProductionWiring:
     def test_the_step_is_run_as_a_module_so_main_is_used(self):
         src = self.SHELL.read_text(encoding='utf-8')
         assert 'python3 -m geobingan_sync.steps.match_permits' in src
+
+
+class TestTheWeeklyReportPdf:
+    """週報 PDF 是第五個出口（🔴 第二輪外部審查的第 5 項）。
+
+    那張趨勢小表裡的「警戒」來自 registry，其餘三格來自 mapping。原本直接印
+    箭頭，於是步驟 2.5 失敗時 PDF 上會印一個「警戒 0」——跟快照當初印
+    「→ 不變」是同一種謊，只是換了一個出口，而且這個出口會上傳到 ClickUp。
+    """
+
+    STATS = {'period_end': '2026-12-31', 'period_start': '2026-12-24',
+             'report_date': '2026-12-31', 'statuses': {}, 'total': 634,
+             'total_ai': 10, 'total_pdfs': 44402, 'updated': [],
+             'danger_alerts': [], 'warning_alerts': []}
+    TREND = {'total_change': 0, 'pdfs_change': 21, 'ai_change': 0,
+             'named_change': 0, 'alerts_change': 0, 'new_permits': [],
+             'period': 'p'}
+
+    def _cell(self, state):
+        import re
+        from geobingan_sync.steps.generate_weekly_report import generate_html
+        html = generate_html(dict(self.STATS,
+                                  trend=dict(self.TREND, registry_fresh=state)),
+                             'sync')
+        m = re.search(r'警戒 (.{0,80}?)</td>', html)
+        assert m, '找不到警戒那一格'
+        return m.group(1)
+
+    def test_a_stale_registry_does_not_print_a_zero(self):
+        assert '未更新' in self._cell(False)
+        assert '>0<' not in self._cell(False)
+
+    def test_an_unknown_state_does_not_print_a_zero(self):
+        assert '更新狀態未取得' in self._cell('unwritten')
+        assert '更新狀態未取得' in self._cell(None)
+
+    def test_a_fresh_registry_prints_the_number(self):
+        assert '>0<' in self._cell(True)
+
+    def test_the_mapping_sourced_cells_are_untouched(self):
+        import re
+        from geobingan_sync.steps.generate_weekly_report import generate_html
+        html = generate_html(dict(self.STATS,
+                                  trend=dict(self.TREND, registry_fresh=False)),
+                             'sync')
+        assert re.search(r'雲端 <span[^>]*>\+21</span>', html)
+        assert '建案 <span' in html
 
 
 class TestTheDecemberThirtyFirstIncident:

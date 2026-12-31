@@ -175,8 +175,16 @@ class RoundLedger:
         fails = prev.get('consecutive_failures')
         if not isinstance(fails, int) or isinstance(fails, bool) or fails < 0:
             fails = 0
-        if prev and version is not UNKNOWN_VERSION \
-                and not prev.get(self.known_field, True):
+        if (prev and version is not UNKNOWN_VERSION
+                and not prev.get(self.known_field, True)
+                # 🔴 第二輪外部審查的第 3 項：這條 `return 0` 排在「回頭認定被殺掉
+                # 那一輪」和 `zero_requires_ok` 之前，所以對產物由多次寫入組成的
+                # 步驟，它會把**明確記下來的失敗**也一起丟掉：部署後版本一開始
+                # 讀不出來（version_known=False），累積了 2 輪失敗，再一輪發布完
+                # 城市 A 就被殺掉——下一輪開頭這裡直接回 0，兩輪失敗加那一輪全部
+                # 消失。對這種步驟，取得基準不該清掉有紀錄的失敗，所以跳過這條，
+                # 讓它走下面正常的加總（那邊的歸零本來就要求 `ok`）。
+                and not self.zero_requires_ok):
             # 🔴 第七輪外部審查：從「沒有基準」變成「讀得到版本」的那一刻，之前
             # 累積的那段**無法確認連續性**，不可以直接綁到這個版本上。被終止的
             # 那一輪也許其實已經成功了（無從得知），沿用舊帳就會對著一份剛更新的

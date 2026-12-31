@@ -210,7 +210,18 @@ tr:nth-child(even) {{ background: #fafafa; }}
         html += f'<td style="border:none;padding:4px 12px">建案 {arrow(trend["total_change"])}</td>'
         html += f'<td style="border:none;padding:4px 12px">雲端 {arrow(trend["pdfs_change"])}</td>'
         html += f'<td style="border:none;padding:4px 12px">AI {arrow(trend["ai_change"])}</td>'
-        html += f'<td style="border:none;padding:4px 12px">警戒 {arrow(trend["alerts_change"])}</td>'
+        # 「警戒」來自 registry（步驟 2.5 寫的），其餘三格來自 mapping（步驟 1）。
+        # 🔴 第二輪外部審查的第 5 項：這裡原本直接印箭頭，於是步驟 2.5 失敗、
+        # registry 停在上一輪時，週報 PDF 上會印一個「警戒 0」——跟快照趨勢當初
+        # 印「→ 不變」是同一種謊，只是換了一個出口。
+        _fresh = trend.get('registry_fresh')
+        if _fresh is True:
+            _alerts = arrow(trend["alerts_change"])
+        elif _fresh is False:
+            _alerts = '<span style="color:#6b7280">未更新</span>'
+        else:
+            _alerts = '<span style="color:#6b7280">更新狀態未取得</span>'
+        html += f'<td style="border:none;padding:4px 12px">警戒 {_alerts}</td>'
         html += '</tr></table>'
 
         if trend.get('new_permits'):

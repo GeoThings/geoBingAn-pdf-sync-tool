@@ -718,7 +718,8 @@ MATCH_FAIL_ERROR = 3
 def _match_failure_streak(result_base=None, current_version=None):
     """讀步驟 2.5 自己寫下的連續失敗輪數。回 `(輪數, 最近原因, 不可用的理由)`。
 
-    三條規則和 `_inventory_failure_streak` **刻意一字不差**（同一種帳、同一種坑）：
+    三條規則與 `_inventory_failure_streak` 同源（同一種帳、同一種坑），**只有
+    第三條刻意嚴一級**——見下面「版本對不上」那段。
 
     **檔案不存在 → 不出聲**：步驟 2.5 第一次跑完之前它本來就不存在，拿「檔案
     不在」當失敗，新機器、新分支一上線就會紅。
@@ -726,10 +727,17 @@ def _match_failure_streak(result_base=None, current_version=None):
     **檔案在、但讀不出計數 → 要說出來**：那是安全網自己壞掉。不折成 0——
     **未取得 ≠ 0**（本專案為這件事流血三次，見 `step_results` 檔頭）。
 
-    **計數記的版本和現在的 registry 對不上 → 不是證據，而且不必出聲**：那代表
-    registry 在這筆帳之後又被成功重建過，連續已經斷了，只是帳還沒補上——那是
-    好消息，不是故障。比的是 registry 自己的 `max(updated_at)`，不是兩個檔案的
-    寫入時間先後（牆鐘會因校時、時區、不同行程而互相矛盾）。
+    **計數記的版本和現在的 registry 對不上，而且那筆帳自己說成功 → 不是證據，
+    也不必出聲**：那代表 registry 在這筆帳之後又被成功重建過，連續已經斷了，只是
+    帳還沒補上——那是好消息，不是故障。比的是 registry 的內容指紋
+    （`permit_registry.version`），不是兩個檔案的寫入時間先後（牆鐘會因校時、
+    時區、不同行程而互相矛盾），也不是 `max(updated_at)`（會被一筆未來的戳記
+    釘死，見那邊的註解）。
+
+    🔴 第二輪外部審查的第 1 項：**「那筆帳自己說成功」這個條件原本沒有**，於是
+    產生端剛補上的嚴格規則在這一側被整個繞過：城市 A 發布完、行程被殺掉時版本
+    已經前進，產生端算出連續 3 輪，這裡卻回 `(0, None, None)`——早上的健檢照樣
+    綠燈。部分發布不可以作廢已經記下來的失敗。
     """
     from geobingan_sync import step_results
     path = step_results.path_for(step_results.MATCH, result_base)
@@ -739,7 +747,7 @@ def _match_failure_streak(result_base=None, current_version=None):
     fails = data.get('consecutive_failures') if isinstance(data, dict) else None
     if not isinstance(fails, int) or isinstance(fails, bool) or fails < 0:
         return 0, None, '結果檔讀不出連續失敗次數'
-    if data.get('registry_version') != current_version:
+    if data.get('registry_version') != current_version and data.get('ok'):
         return 0, None, None
     return fails, (data.get('reason') or '原因未記錄'), None
 
@@ -777,7 +785,11 @@ def check_name_registry(registry_path=None, result_base=None):
 
     named_part = f'、其中 {named} 筆有名稱' if isinstance(named, int) else ''
     if isinstance(version, str):
-        base = f'registry {version[:10]} 重建、{permits} 筆{named_part}'
+        # 版本是內容指紋（給機器比對的），人要看的日期另外取——那個值只進訊息，
+        # 不參與任何判斷（見 permit_registry.last_rebuilt）。
+        rebuilt = permit_registry.last_rebuilt(registry_path)
+        when = f'{rebuilt:%Y-%m-%d} 重建、' if rebuilt else ''
+        base = f'registry {when}{permits} 筆{named_part}'
     else:
         # 問不出版本＝絕對判準這段期間不作數，要講出來而不是靜靜地當作正常。
         return 'warning', (f'registry {permits} 筆{named_part}，'

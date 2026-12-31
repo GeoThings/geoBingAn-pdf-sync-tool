@@ -11,6 +11,7 @@
 **不該為了讀一個 JSON 而去相依 Google 用戶端與 .env**——那等於讓安全網跟著最重
 的那條線一起倒。這裡只有 `json`。
 """
+import hashlib
 import json
 from datetime import datetime
 
@@ -40,19 +41,31 @@ def _load(path: str = None):
     return data, 'ok'
 
 
-def version(path: str = None, now=None):
-    """registry 目前的「版本」——全部 entry 裡最新的那個 `updated_at`。
+def version(path: str = None):
+    """registry 目前的「版本」——**內容指紋**（整份 registry 的 sha256 前 16 碼）。
 
     回傳三種值，**三種必須分得開**（同 `refresh_pdf_inventory.published_scan`）：
       * 字串              ＝ 目前的版本
       * `None`            ＝ 確認還沒有版本（檔案不存在，或裡面一筆建案都沒有）
-      * `UNKNOWN_VERSION` ＝ 問不出版本（壞掉、權限、不是 dict，或有 entry 卻
-        一個可用的 `updated_at` 都沒有——那是舊格式或半套資料，不是「沒有版本」）
+      * `UNKNOWN_VERSION` ＝ 問不出版本（壞掉、權限、不是 dict，或算不出指紋）
 
-    為什麼拿 `max(updated_at)` 當版本：`build_registry()` 對**每一筆**走訪到的
-    建案都寫一次 `entry['updated_at'] = datetime.now().isoformat()`
-    （`steps/match_permits.py` 第 861 行），所以這個值就是「registry 上次被重建的
-    時間」，而且是**產生端寫下來的同一個事實**，兩邊看到的是同一個值。
+    為什麼是內容指紋，不是 `max(updated_at)`（🔴 第一、二輪外部審查各打掉一版）：
+
+    * 第一版拿 `max(updated_at)`。`build_registry()` 只刷新**這一輪走訪到的**
+      建案，沒走訪到的保留原值，所以只要有一筆留存的 entry 帶著比較晚的戳記
+      （時鐘曾經跑太快就會這樣），`max()` 就被它釘死——之後每一次**成功**的重建
+      版本都不動，健檢會對著一份剛重建好的 registry 報「連續 N 輪沒更新」。
+    * 第二版改成「排除未來的戳記」。這更糟：版本變成**時間的函數**。registry
+      一個字都沒動，10:00 讀到 V1、11:00 就讀到那筆 10:30 的戳記——光是等時間過去
+      就看起來「發布了新版本」，於是一筆記著 V1 的失敗帳突然對不上，健檢在沒有
+      任何重建發生的情況下轉綠。這正是「假告警比漏報更傷」的反面：**假平安**。
+    * 內容指紋只取決於落在磁碟上的位元組：registry 沒動就不會變，動了就會變，
+      不受時鐘、時區、校時、mtime、未來戳記影響。`build_registry()` 每次成功都會
+      刷新走訪到的每一筆的 `updated_at`，所以成功的重建一定改到內容。
+
+    已知的限制：一次**什麼都沒走訪到**的成功重建（來源全空）內容不會變，看起來
+    像「沒有發布新版本」。那時走的是「自稱成功卻沒確認到新版本」那條——不加也不
+    歸零——所以不會製造假告警，只是不會替既有的連續次數解套。
 
     不拿檔案 mtime：mtime 會因為別的程式碰同一個檔、校時、備份還原而改變，那不是
     「有沒有重新比對過」的證據（同 `published_scan` 那段「不比寫入時間先後」）。
@@ -68,19 +81,48 @@ def version(path: str = None, now=None):
         return UNKNOWN_VERSION
     if not data:
         return None                   # 確認是空的
-    stamps = [e.get('updated_at') for e in data.values() if isinstance(e, dict)]
-    stamps = [s for s in stamps if isinstance(s, str) and s.strip()]
-    # 🔴 第一輪外部審查（Q-226）：**未來的戳記要排除**。`build_registry()` 只會
-    # 刷新這一輪走訪到的建案，沒走訪到的保留原值；所以只要有一筆留存的 entry 帶著
-    # 比現在還晚的時間（時鐘曾經跑太快、之後被校正回來就會這樣），`max()` 就被它
-    # 釘死——之後每一次**成功**的重建版本都不動，於是「自稱成功卻沒確認到新版本」
-    # 那條分支會一直沿用舊計數，健檢對著一份剛重建好的 registry 報「連續 N 輪沒
-    # 更新」。假告警比漏報更傷。
-    cutoff = (now or datetime.now()).isoformat()
-    usable = [s for s in stamps if s <= cutoff]
-    # 有戳記、但全都在未來＝這些值不可信，算「問不出版本」而不是「沒有版本」
-    # （壓成 None 的話，下一輪會把它讀成版本變動而把連續失敗次數洗掉）。
-    return max(usable) if usable else UNKNOWN_VERSION
+    try:
+        blob = json.dumps(data, sort_keys=True, ensure_ascii=False,
+                          separators=(',', ':')).encode('utf-8')
+    except (TypeError, ValueError):                                 # noqa: BLE001
+        return UNKNOWN_VERSION        # 算不出指紋＝問不出版本，不可以當成沒有
+    return hashlib.sha256(blob).hexdigest()[:16]
+
+
+def last_rebuilt(path: str = None, now=None):
+    """最近一次重建的時間。**只用來給人看，不當證據**（回 `datetime` 或 `None`）。
+
+    判燈用的是 `version()` 的內容指紋；這個值只進健檢訊息裡那句「registry
+    YYYY-MM-DD 重建」。所以這裡可以放心解析時間字串——解析不出來就跳過，不會
+    因此影響任何計數。
+
+    🔴 第二輪外部審查的第 4 項：字面比大小會收下不合法與其實在未來的值
+    （`2026-12-31T09:99:99` 不合法；`2026-12-31T09:00:00-08:00` 在
+    `2026-12-31T10:00:00+08:00` 的字面比較下看起來比較早，實際上晚了 15 小時）。
+    所以這裡真的 `fromisoformat()` 解析、把帶時區的正規化成本機時間，再排除未來。
+    """
+    data, state = _load(path)
+    if state != 'ok' or not data:
+        return None
+    cutoff = now or datetime.now()
+    best = None
+    for entry in data.values():
+        if not isinstance(entry, dict):
+            continue
+        stamp = entry.get('updated_at')
+        if not isinstance(stamp, str) or not stamp.strip():
+            continue
+        try:
+            when = datetime.fromisoformat(stamp.strip())
+        except ValueError:
+            continue                  # 不合法的字串：跳過，不讓它冒充版本
+        if when.tzinfo is not None:
+            when = when.astimezone().replace(tzinfo=None)
+        if when > cutoff:
+            continue                  # 未來的戳記不可能是「上次重建的時間」
+        if best is None or when > best:
+            best = when
+    return best
 
 
 def stats(path: str = None) -> dict:

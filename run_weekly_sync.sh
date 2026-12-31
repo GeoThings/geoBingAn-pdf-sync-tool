@@ -494,7 +494,11 @@ if [ "$WEEKDAY" = "1" ] && [ $V2_SKIPPED -ne 0 ]; then
 elif [ "$WEEKDAY" = "1" ]; then
     echo "📄 步驟 5/5: 產生 sync 週報 PDF（週一例行）..." | tee -a "$LOG_FILE"
     echo "----------------------------------------" | tee -a "$LOG_FILE"
-    if python3 -m geobingan_sync.steps.generate_weekly_report --type sync --upload 2>&1 | tee -a "$LOG_FILE"; then
+    # 本輪起點也要給這一支：它內部會再呼叫一次 save_snapshot()，沒有邊界的話
+    # 會把前面那次記下來的 registry_fresh 覆寫成「不知道」（🔴 第二輪外部審查的
+    # 第 5 項）。同樣只注入這一個命令，不全域 export——理由見快照那一行的註解。
+    if SYNC_RUN_STARTED="${RUN_STARTED_ISO}" \
+        python3 -m geobingan_sync.steps.generate_weekly_report --type sync --upload 2>&1 | tee -a "$LOG_FILE"; then
         echo "✅ 週報已上傳到 ClickUp" | tee -a "$LOG_FILE"
     else
         echo "⚠️  週報產生或上傳失敗（不影響同步結果）" | tee -a "$LOG_FILE"
