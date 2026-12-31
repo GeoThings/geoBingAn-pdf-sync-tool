@@ -103,10 +103,39 @@ def gather_stats(mapping, registry, days=7):
     }
 
 
+def registry_caveat(fresh):
+    """registry 沒重建（或狀態未取得）時要補的那句話。新鮮就回空字串。
+
+    🔴 第三輪外部審查的第 5 項：趨勢那一格改好了，可是**卡片上那兩個大數字**
+    （🔴 行動值／⚠️ 警戒值）和上傳到 ClickUp 的摘要照樣把舊資料當成現況印出來，
+    步驟 2.5 失敗時會印「0 個」。那是同一種謊，而且這兩個出口比趨勢更醒目。
+    """
+    if fresh is True:
+        return ''
+    if fresh is False:
+        return '步驟 2.5 這輪沒重建 registry，警戒數字沿用上一輪、不是現況'
+    if fresh == 'superseded':
+        return '這份數字量的不是現在這一版 registry，不是現況'
+    return '步驟 2.5 這輪有沒有重建 registry 未取得，警戒數字可能沿用上一輪'
+
+
 def generate_html(stats, report_type='summary'):
     """產生週報 HTML"""
     s = stats
     title = '建案監測同步報告' if report_type == 'sync' else '建案監測週報'
+
+    # registry 沒重建時，來自它的那兩張卡（行動值／警戒值）不可以把舊數字當成
+    # 現況印出來（🔴 第三輪外部審查的第 5 項）。
+    _caveat = registry_caveat(s.get('registry_fresh'))
+
+    def _reg_num(n):
+        return n if not _caveat else '—'
+
+    def _reg_note():
+        if not _caveat:
+            return ''
+        return ('<div style="font-size:10px;color:#6b7280;margin:-10px 0 14px">'
+                f'🔴 行動值／⚠️ 警戒值：{_caveat}</div>')
     
     # 狀態名稱（與 web 版一致）
     status_labels = {
@@ -193,9 +222,10 @@ tr:nth-child(even) {{ background: #fafafa; }}
 <div class="stat-card"><div class="num">{s["total_pdfs"]:,}</div><div class="label">雲端報告</div></div>
 <div class="stat-card"><div class="num">{s["total_ai"]:,}</div><div class="label">AI 已分析</div></div>
 <div class="stat-card"><div class="num">{len(s["updated"])}</div><div class="label">本週更新</div></div>
-<div class="stat-card danger"><div class="num">{len(s["danger_alerts"])}</div><div class="label">🔴 行動值</div></div>
-<div class="stat-card warning"><div class="num">{len(s["warning_alerts"])}</div><div class="label">⚠️ 警戒值</div></div>
+<div class="stat-card danger"><div class="num">{_reg_num(len(s["danger_alerts"]))}</div><div class="label">🔴 行動值</div></div>
+<div class="stat-card warning"><div class="num">{_reg_num(len(s["warning_alerts"]))}</div><div class="label">⚠️ 警戒值</div></div>
 </div>
+{_reg_note()}
 '''
 
     # Trend section (if available)
@@ -210,7 +240,25 @@ tr:nth-child(even) {{ background: #fafafa; }}
         html += f'<td style="border:none;padding:4px 12px">建案 {arrow(trend["total_change"])}</td>'
         html += f'<td style="border:none;padding:4px 12px">雲端 {arrow(trend["pdfs_change"])}</td>'
         html += f'<td style="border:none;padding:4px 12px">AI {arrow(trend["ai_change"])}</td>'
-        html += f'<td style="border:none;padding:4px 12px">警戒 {arrow(trend["alerts_change"])}</td>'
+        # 「警戒」來自 registry（步驟 2.5 寫的），其餘三格來自 mapping
+        # （步驟 3 寫的，而快照跑在步驟 3 之前——那一側慢一輪，見 Q-227）。
+        # 🔴 第二輪外部審查的第 5 項：這裡原本直接印箭頭，於是步驟 2.5 失敗、
+        # registry 停在上一輪時，週報 PDF 上會印一個「警戒 0」——跟快照趨勢當初
+        # 印「→ 不變」是同一種謊，只是換了一個出口。
+        _fresh = trend.get('registry_fresh')
+        # 🔴 第四輪外部審查的第 7 項：**趨勢是相減，兩端都要新鮮。**文字版
+        # （`format_diff`）第三輪就改了，這裡還在只看今天這一端。
+        if _fresh is True and trend.get('prev_registry_fresh') is not True:
+            _fresh = 'stale_baseline'
+        if _fresh is True:
+            _alerts = arrow(trend["alerts_change"])
+        elif _fresh is False:
+            _alerts = '<span style="color:#6b7280">未更新</span>'
+        elif _fresh == 'stale_baseline':
+            _alerts = '<span style="color:#6b7280">未更新（基準那一輪沒重建）</span>'
+        else:
+            _alerts = '<span style="color:#6b7280">更新狀態未取得</span>'
+        html += f'<td style="border:none;padding:4px 12px">警戒 {_alerts}</td>'
         html += '</tr></table>'
 
         if trend.get('new_permits'):
@@ -244,7 +292,13 @@ tr:nth-child(even) {{ background: #fafafa; }}
 
     # Danger alerts
     if s['danger_alerts']:
-        html += '<h2 style="color:#dc2626">🔴 行動值超標建案 — 需立即評估</h2>\n<table>\n'
+        # 🔴 第四輪外部審查的第 10 項：卡片改成「—」了，這兩段標題卻還寫著
+        # 「需立即評估」「持續監控」——清單本身是上一輪的舊資料，標題卻在要求
+        # 讀的人現在就去處理。卡片旁那句註說的是「數字」，不涵蓋這兩段清單。
+        _hist = '（舊資料：' + _caveat + '）' if _caveat else ''
+        html += ('<h2 style="color:#dc2626">🔴 行動值超標建案 — '
+                 + ('需立即評估' if not _caveat else '上一輪的清單') + _hist
+                 + '</h2>\n<table>\n')
         html += '<tr><th>建照號碼</th><th>工地名稱</th><th>觸發日期</th><th>異常說明</th></tr>\n'
         for a in s['danger_alerts']:
             detail = '、'.join(a['details']) if a['details'] else '有感測器超過行動值'
@@ -254,7 +308,9 @@ tr:nth-child(even) {{ background: #fafafa; }}
 
     # Warning alerts
     if s['warning_alerts']:
-        html += '<h2 style="color:#d97706">⚠️ 警戒值超標建案 — 持續監控</h2>\n<table>\n'
+        html += ('<h2 style="color:#d97706">⚠️ 警戒值超標建案 — '
+                 + ('持續監控' if not _caveat else '上一輪的清單') + _hist
+                 + '</h2>\n<table>\n')
         html += '<tr><th>建照號碼</th><th>工地名稱</th><th>觸發日期</th></tr>\n'
         for a in s['warning_alerts']:
             a_name = a['name'] if a['name'] and a['name'] != '-' else '（未命名）'
@@ -386,11 +442,16 @@ def main():
 
     # 儲存快照並取得趨勢
     try:
-        from geobingan_sync.steps.weekly_snapshot import save_snapshot, get_previous_snapshot, compute_diff
-        current_snap = save_snapshot()
+        from geobingan_sync.steps.weekly_snapshot import (
+            snapshot_for_report, get_previous_snapshot, compute_diff)
+        # 沿用今天已存的快照，不要重新量一次（見 snapshot_for_report 的註解）
+        current_snap = snapshot_for_report()
         previous_snap = get_previous_snapshot()
         trend = compute_diff(current_snap, previous_snap)
         stats['trend'] = trend
+        # registry 的新鮮度要**獨立於 trend** 傳下去：沒有前一份快照時 trend 是
+        # None，但卡片與警戒清單照樣會印數字（🔴 第三輪外部審查的第 5 項）。
+        stats['registry_fresh'] = current_snap.get('registry_fresh')
         if trend:
             print(f"  趨勢：建案{'+' if trend['total_change']>=0 else ''}{trend['total_change']}、"
                   f"AI{'+' if trend['ai_change']>=0 else ''}{trend['ai_change']}、"
@@ -412,6 +473,7 @@ def main():
     # 上傳到 ClickUp
     if args.upload:
         emoji = '🔄' if args.type == 'sync' else '📊'
+        caveat = registry_caveat(stats.get('registry_fresh'))
         summary = (
             f'{emoji} {"同步報告" if args.type == "sync" else "週報"} '
             f'{stats["period_start"]} — {stats["period_end"]}\n\n'
@@ -420,8 +482,9 @@ def main():
             f'• AI 已分析：{stats["total_ai"]:,} 份\n'
             f'• 本週更新：{len(stats["updated"])} 個建案\n'
             f'• 🔴 行動值超標：{len(stats["danger_alerts"])} 個\n'
-            f'• ⚠️ 警戒值超標：{len(stats["warning_alerts"])} 個\n\n'
-            f'詳見附件 PDF。'
+            f'• ⚠️ 警戒值超標：{len(stats["warning_alerts"])} 個\n'
+            + (f'  ⚠️ {caveat}\n' if caveat else '')
+            + '\n詳見附件 PDF。'
         )
         upload_to_clickup(pdf_path, summary)
 

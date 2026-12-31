@@ -700,6 +700,132 @@ RETIRED_CHECKS = {
 }
 
 
+#: 步驟 2.5 自己數的「連續幾輪沒更新 registry」門檻（Q-226）。
+#:
+#: 門檻和步驟 1.5 取一樣的 2／3，理由也一樣：2026-12-31 那次是對方站台的一次抖動
+#: （`riskmap.today` 兩次 ReadTimeout），單輪就告警只會製造雜訊；真正要抓的是
+#: 「一直比對不成功、registry 停在舊日期而沒有人知道」。
+#:
+#: 🔴 為什麼需要這一項：在它之前，步驟 2.5 失敗**在任何地方都看不到**——
+#: `run_weekly_sync.sh:378–380` 只印一行 ⚠️ 就繼續，整輪仍記 `success`、
+#: `sync_status` 的 `errors` 是 `None`、健檢沒有這一項，連快照趨勢都還印
+#: 「名稱覆蓋：→ 不變」（那個「不變」是資料沒更新造成的假安心）。
+#: 2026-12-31 10:00 那輪就是這樣：registry 停在 12/29 10:14，而摘要是 ✅ 成功。
+MATCH_FAIL_WARN = 2
+MATCH_FAIL_ERROR = 3
+
+
+def _match_failure_streak(result_base=None, current_version=None):
+    """讀步驟 2.5 自己寫下的連續失敗輪數。回 `(輪數, 最近原因, 不可用的理由)`。
+
+    三條規則與 `_inventory_failure_streak` 同源（同一種帳、同一種坑），**只有
+    第三條刻意嚴一級**——見下面「版本對不上」那段。
+
+    **檔案不存在 → 不出聲**：步驟 2.5 第一次跑完之前它本來就不存在，拿「檔案
+    不在」當失敗，新機器、新分支一上線就會紅。
+
+    **檔案在、但讀不出計數 → 要說出來**：那是安全網自己壞掉。不折成 0——
+    **未取得 ≠ 0**（本專案為這件事流血三次，見 `step_results` 檔頭）。
+
+    **計數記的版本和現在的 registry 對不上，而且那筆帳自己說成功 → 不是證據，
+    也不必出聲**：那代表 registry 在這筆帳之後又被成功重建過，連續已經斷了，只是
+    帳還沒補上——那是好消息，不是故障。比的是 registry 的內容指紋
+    （`permit_registry.version`），不是兩個檔案的寫入時間先後（牆鐘會因校時、
+    時區、不同行程而互相矛盾），也不是 `max(updated_at)`（會被一筆未來的戳記
+    釘死，見那邊的註解）。
+
+    🔴 第二輪外部審查的第 1 項：**「那筆帳自己說成功」這個條件原本沒有**，於是
+    產生端剛補上的嚴格規則在這一側被整個繞過：城市 A 發布完、行程被殺掉時版本
+    已經前進，產生端算出連續 3 輪，這裡卻回 `(0, None, None)`——早上的健檢照樣
+    綠燈。部分發布不可以作廢已經記下來的失敗。
+    """
+    from geobingan_sync import match_ledger, step_results
+    path = step_results.path_for(step_results.MATCH, result_base)
+    if not os.path.exists(path):
+        return 0, None, None
+    data = step_results.read_carryover(step_results.MATCH, base=result_base)
+    raw = data.get('consecutive_failures') if isinstance(data, dict) else None
+    if not isinstance(raw, int) or isinstance(raw, bool) or raw < 0:
+        return 0, None, '結果檔讀不出連續失敗次數'
+    # 🔴 第四輪外部審查的第 9 項：這裡原本自己實作一次「版本對不上就不採信」，
+    # 於是和產生端各說各話——**被看門狗殺掉的那一輪**（pending ＋ 死掉的 PID）
+    # 產生端算 2 輪、這裡算 1 輪，健檢要等到下一輪開始才看得到；如果沒有下一輪，
+    # 那則告警永遠不會出現。現在直接呼叫帳本自己的判定（`concluded_failures`
+    # **只讀不寫**，不會動到任何檔案），四個判定者共用同一份規則。
+    fails = match_ledger.LEDGER.concluded_failures(data, current_version)
+    return fails, (data.get('reason') or '原因未記錄'), None
+
+
+def check_name_registry(registry_path=None, result_base=None):
+    """步驟 2.5（建案名稱交叉比對）有沒有真的更新 `state/permit_registry.json`。
+
+    registry 是**步驟 3 那份建照監測追蹤報告的名稱來源**
+    （`generate_permit_tracking_report.py:849`），也是快照裡「名稱覆蓋」「監測警戒」
+    兩個數字的來源（`weekly_snapshot.save_snapshot`）。它停住的時候報告不會壞掉、
+    只會悄悄沿用舊名稱——所以這一項要在它停住時出聲。
+
+    判準刻意**只有絕對的那一條**（產生端累加的連續失敗輪數），沒有「registry 幾天
+    沒更新」這種相對或絕對天數判準：步驟 2.5 在 v2 不可用時是**刻意跳過**的
+    （`run_weekly_sync.sh:372–374`，那輪記 `partial`），用天數判準會把那段正常的
+    停擺報成故障——而 v2 的狀態本來就由「同步狀態」那一項回答，兩盞燈不講同一件事。
+
+    **已知的殘餘缺口**（與步驟 1.5 同一型，刻意不在這支 PR 處理）：結果檔寫不出來
+    時這一條會失準——從頭到尾沒建立過就一直安靜；已經存在但後續每次都寫不進去，
+    則會一直沿用那個舊計數。那種情況下接手的是每一輪執行摘要裡的「比對: 未取得」。
+    """
+    from geobingan_sync import permit_registry
+    version = permit_registry.version(registry_path)
+    stats = permit_registry.stats(registry_path)
+    permits, named = stats.get('permits'), stats.get('named')
+
+    if not isinstance(permits, int):
+        return 'error', ('找不到或讀不到建案名稱 registry'
+                         f'（{registry_path or permit_registry.REGISTRY_FILE}）'
+                         '——步驟 3 的監測追蹤報告會拿不到建案名稱（未取得 ≠ 0），'
+                         '請跑 python3 -m geobingan_sync.steps.match_permits')
+    if permits == 0:
+        return 'error', ('建案名稱 registry 是空的——步驟 3 的監測追蹤報告'
+                         '會拿不到任何建案名稱，'
+                         '請跑 python3 -m geobingan_sync.steps.match_permits')
+
+    named_part = f'、其中 {named} 筆有名稱' if isinstance(named, int) else ''
+    # 版本是收據的身分（給機器比對相等用），人要看的日期另外取——那個值只進
+    # 訊息，不參與任何判斷（見 permit_registry.last_rebuilt）。
+    rebuilt = permit_registry.last_rebuilt(registry_path)
+    when = f'{rebuilt:%Y-%m-%d} 發布、' if rebuilt else ''
+    base = f'registry {when}{permits} 筆{named_part}'
+
+    # 🔴 第四輪外部審查的第 1 項：**先算連續輪數，再談版本。**
+    # 原本「收據不存在就安靜」那一條排在讀計數之前，於是這套上線後只要步驟 2.5
+    # 一直失敗（從來沒成功發布過、所以沒有收據），帳本明明記著 1、2、3 輪，健檢
+    # 卻直接回綠燈——12-31 那次事故可以在部署之後原封不動地繼續下去。已經記下來
+    # 的失敗是產生端自己寫的證據，不需要收據也成立。
+    fails, fail_reason, counter_problem = _match_failure_streak(
+        result_base, current_version=version)
+    if counter_problem:
+        return 'warning', f'{base}，但{counter_problem}——這條判準這一輪不作數'
+    if version is None and fails < MATCH_FAIL_WARN:
+        # 還沒有任何發布紀錄，而且也沒有累積到要出聲的失敗。**不出聲**——同
+        # 「結果檔不存在 → 不出聲」：新機器、新分支，或這套剛上線、步驟 2.5 還沒
+        # 成功發布過一次，都會長這樣，拿它當失敗等於一上線就紅。
+        return 'ok', (f'{base}（還沒有發布紀錄，'
+                      '步驟 2.5 下次成功發布後才開始算「連續幾輪沒更新」）')
+    if version is not None and not isinstance(version, str) \
+            and fails < MATCH_FAIL_WARN:
+        # 收據在、但讀不出來或和 registry 對不上＝這條判準不作數，要講出來。
+        return 'warning', (f'{base}，但發布收據讀不出來、或它認證的不是現在這份'
+                           ' registry——「連續幾輪沒更新」這條判準在它恢復一致'
+                           '之前不作數')
+    if fails >= MATCH_FAIL_ERROR:
+        return 'error', (f'{base}，步驟 2.5 已連續 {fails} 輪沒更新 registry'
+                         f'（最近原因：{fail_reason}）'
+                         '——步驟 3 的報告與快照的「名稱覆蓋」正在拿舊資料')
+    if fails >= MATCH_FAIL_WARN:
+        return 'warning', (f'{base}，步驟 2.5 已連續 {fails} 輪沒更新 registry'
+                           f'（最近原因：{fail_reason}）')
+    return 'ok', base
+
+
 DEFAULT_CHECKS = [
     ('JWT Token', check_token),
     ('磁碟空間', check_disk),
@@ -707,6 +833,7 @@ DEFAULT_CHECKS = [
     ('排程 Job', check_launchd_jobs),
     ('清單新鮮度', check_list_freshness),
     ('雲端硬碟清單', check_pdf_inventory_freshness),
+    ('名稱比對', check_name_registry),
     ('來源資料夾', check_folder_deaths),
     ('未支援來源', check_unsupported_sources),
     ('同步錯誤', check_sync_errors),

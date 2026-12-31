@@ -71,6 +71,63 @@ MONTHLY_DROP_THRESHOLD = 0.3
 MONTHLY_MIN_BASELINE = 10
 
 
+def _registry_fresh_this_round():
+    """這一輪的步驟 2.5 有沒有真的重建 registry。回 True／False／None（不知道）。
+
+    為什麼快照要記這件事（Q-226）：快照裡的 `named_permits`、`api_matched`、
+    `alerts_confirmed` 三個數字**全部來自 registry**（步驟 2.5 寫的），其餘
+    `total_permits`／`total_pdfs`／`total_ai` 來自 `permit_system_mapping.json`。
+
+    🔴 第三輪外部審查的第 9 項（既有問題，刻意不在這支處理）：mapping 是**步驟
+    3** 寫的，而快照跑在步驟 3 之前（`run_weekly_sync.sh:383` vs `:406`），所以
+    那三個數字其實慢一輪——這支 PR 只負責讓 registry 那一側說實話，mapping 那一側
+    的新鮮度要另外追（已登記成待辦）。`alerts_confirmed` 同時吃兩邊（registry 的
+    `live_alerts` ＋ mapping 的 `system_count`），所以它歸在 registry 這一側。
+    2026-12-31 10:00 那輪步驟 2.5 失敗、registry 停在 12/29，於是趨勢那段印出
+    「名稱覆蓋：→ 不變」「監測警戒：→ 不變」——那個「不變」是**資料沒更新**造成
+    的，不是現實沒變。讀的人會當成一切正常，那比不印還糟。
+
+    回四種值，**「不知道」不可以沿用原本的印法**（🔴 第一輪外部審查，Q-226：
+    原本 `None` 走一般箭頭，於是「有本輪起點、但步驟 2.5 連結果都沒寫下來」
+    ——例如模組匯入就失敗、根本沒進 `begin_round()`——照樣會印出「名稱覆蓋：
+    → 不變」，正是這支 PR 在修的那個假安心。更糟的是我原本還寫了一筆測試去
+    保護那個印法）：
+
+      * `True`         ＝ 這一輪重建過
+      * `False`        ＝ 這一輪步驟 2.5 回報失敗
+      * `'unwritten'`  ＝ 有本輪起點，但這一輪沒有結果可讀（異常）
+      * `None`         ＝ 沒有本輪起點（直接跑 CLI），無從判斷
+    """
+    from geobingan_sync import step_results
+    not_before = step_results.parse_run_started(
+        os.environ.get('SYNC_RUN_STARTED', ''))
+    if not_before is None:
+        return None                   # 沒有本輪起點
+    data = step_results.read(step_results.MATCH, not_before=not_before)
+    if not isinstance(data, dict):
+        return 'unwritten'            # 有起點卻沒有結果：那本身就不正常
+    # 🔴 第三輪外部審查的第 2 項：讀帳本**記下來的判定**，不要自己從 `ok` 再推
+    # 一次。只看 `ok` 的話，一次「自稱成功、但確認不到重新發布」的輪次會讓帳本
+    # 維持連續失敗、快照卻說這輪是新的——兩個出口互相矛盾。
+    # （`step_result_match.json` 是這支 PR 才有的檔，沒有舊版相容問題。）
+    if not data.get('republished'):
+        return False
+    # 發布過了——但**現在這份 registry 還是它發布的那一版嗎**？步驟 2.5 收尾之後、
+    # 快照跑之前被還原或被別的工具改掉，`republished` 仍然是 True，而這份快照量
+    # 到的已經不是它認證的那份資料了（🔴 第五輪外部審查的第 3 項）。
+    now_v, was = _registry_version(), data.get('registry_version')
+    if not isinstance(now_v, str) or not isinstance(was, str) or now_v != was:
+        return 'superseded'
+    return True
+
+
+def _registry_version():
+    """目前的發布收據身分（只用來標記這份快照量的是哪一版）。"""
+    from geobingan_sync import permit_registry
+    v = permit_registry.version()
+    return v if isinstance(v, str) else None
+
+
 def save_snapshot():
     """儲存本週快照"""
     with open(f'{STATE_DIR}/permit_system_mapping.json', 'r', encoding='utf-8') as f:
@@ -98,6 +155,13 @@ def save_snapshot():
         'named_permits': sum(1 for e in registry.values() if e.get('name')),
         'api_matched': sum(1 for e in registry.values() if e.get('api_match')),
         'alerts_confirmed': alerts_confirmed,
+        # 下面三個數字的資料源（registry）這一輪有沒有重建；None＝不知道。
+        # 趨勢那段靠它決定「不變」能不能講（Q-226）。
+        'registry_fresh': _registry_fresh_this_round(),
+        # 這份快照是對哪一版 registry 量的（🔴 第四輪外部審查的第 8 項）：報表
+        # 沿用快照時要能確認「現在這份 registry 還是當時那一版」，否則一份早上
+        # 量到的 `registry_fresh: True` 會被拿去背書下午才換上去的資料。
+        'registry_version': _registry_version(),
         'statuses': statuses,
         'permits': sorted(mapping.keys()),
     }
@@ -109,6 +173,42 @@ def save_snapshot():
 
     print(f"📸 快照已儲存: {filename}")
     return snapshot
+
+
+def snapshot_for_report():
+    """報表用：今天已經有快照就沿用，沒有才存一份。
+
+    🔴 第三輪外部審查的第 6 項：週報與週五摘要都會呼叫 `save_snapshot()`，而
+    週五下午那支（`run_friday_report.sh`）沒有本輪起點，於是它會把早上記下來的
+    `registry_fresh` 覆寫成「不知道」——那一天**已知的失敗狀態就此消失**。
+
+    報表是把已經量好的東西呈現出來，不是一次新的量測；把本輪起點塞給它也不對
+    （那會把下午的執行說成一輪新的量測）。所以這裡沿用。
+    """
+    today = datetime.now().strftime('%Y-%m-%d')
+    path = Path(SNAPSHOT_DIR) / f'{today}.json'
+    if path.exists():
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                # 這份快照量的還是現在這一版 registry 嗎？不是的話，它記的
+                # `registry_fresh` 不能拿來背書現在的資料（🔴 第四輪第 8 項）。
+                now_v = _registry_version()
+                was = data.get('registry_version')
+                # 兩端都要是**真的身分**才算對得上：`None == None`（兩次都問不出
+                # 版本）不是「同一版」（🔴 第五輪外部審查的第 3 項）。
+                if data.get('registry_fresh') is True and not (
+                        isinstance(now_v, str) and isinstance(was, str)
+                        and now_v == was):
+                    data = dict(data, registry_fresh='superseded')
+                    print(f"⚠️  今天的快照量的是另一版 registry（{was} → {now_v}）"
+                          f"——趨勢與警戒數字會標成「未取得」")
+                print(f"📸 沿用今天已存的快照: {path}")
+                return data
+        except Exception as e:                                      # noqa: BLE001
+            print(f"⚠️  今天的快照讀不出來（{type(e).__name__}: {e}）——重新存一份")
+    return save_snapshot()
 
 
 def get_previous_snapshot():
@@ -142,6 +242,11 @@ def compute_diff(current, previous):
         'ai_change': current['total_ai'] - previous['total_ai'],
         'named_change': current['named_permits'] - previous['named_permits'],
         'alerts_change': current['alerts_confirmed'] - previous['alerts_confirmed'],
+        'registry_fresh': current.get('registry_fresh'),
+        # 🔴 第三輪外部審查的第 7 項：**兩端都要可用**。昨天那份快照如果是用
+        # 沒重建的 registry 算出來的，今天就算成功重建，相減出來的也不是
+        # 「昨天到今天的變化」。基準端的狀態要一起帶著走。
+        'prev_registry_fresh': previous.get('registry_fresh'),
     }
     return diff
 
@@ -156,13 +261,33 @@ def format_diff(diff):
         if n < 0: return f'↓{abs(n)}'
         return '→ 不變'
 
+    # 來自 registry（步驟 2.5）的那兩行，在 registry 這輪沒重建時不可以說「不變」
+    # ——那個「不變」是資料沒更新造成的假安心（Q-226）。其餘三行來自 mapping
+    # （步驟 1），不受步驟 2.5 影響，照常印。
+    def registry_arrow(n):
+        state = diff.get('registry_fresh')
+        if state is True and diff.get('prev_registry_fresh') is not True:
+            # 這一端是新的、基準那一端不是：相減的結果不是真正的變化量。
+            return '未更新（上一輪的基準不是用重建過的 registry 算的）'
+        if state is False:
+            return '未更新（步驟 2.5 這輪沒重建 registry，數字沿用上一輪）'
+        if state is True:
+            return arrow(n)
+        # 不知道就說不知道：這兩個數字全部來自 registry，而這一輪有沒有重建過
+        # 問不出來時，「不變」是沒有根據的（🔴 第一輪外部審查，Q-226）。
+        if state == 'unwritten':
+            return '更新狀態未取得（步驟 2.5 這輪沒寫下結果，數字可能沿用上一輪）'
+        if state == 'superseded':
+            return '更新狀態未取得（這份快照量的不是現在這一版 registry）'
+        return '更新狀態未取得（沒有本輪起點，無法判斷 registry 有沒有重建）'
+
     lines = [
         f"📊 趨勢分析（{diff['period']}）",
         f"  建案數：{arrow(diff['total_change'])}",
         f"  雲端報告：{arrow(diff['pdfs_change'])}",
         f"  AI 分析：{arrow(diff['ai_change'])}",
-        f"  名稱覆蓋：{arrow(diff['named_change'])}",
-        f"  監測警戒：{arrow(diff['alerts_change'])}",
+        f"  名稱覆蓋：{registry_arrow(diff['named_change'])}",
+        f"  監測警戒：{registry_arrow(diff['alerts_change'])}",
     ]
 
     if diff['new_permits']:

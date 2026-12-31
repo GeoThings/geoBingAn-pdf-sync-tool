@@ -38,8 +38,11 @@ from google.oauth2 import service_account
 from googleapiclient.discovery import build
 
 from geobingan_sync.mirror_types import is_uploadable_pdf
+from geobingan_sync import (match_ledger, permit_registry, step_results,
+                            step_round)
 
-REGISTRY_FILE = './state/permit_registry.json'
+#: 路徑只有一份，住在 permit_registry（健檢也讀同一個常數）。
+REGISTRY_FILE = permit_registry.REGISTRY_FILE
 ALERT_CSV = './state/alert_data.csv'
 SERVICE_ACCOUNT_FILE = os.environ.get('GOOGLE_CREDENTIALS', './credentials.json')
 
@@ -1071,6 +1074,17 @@ def commit_registry_with_deaths(registry: dict, prior_statuses: dict,
             for d in appended[:5]:
                 print(f"    {d['permit']} {d.get('name', '')}（{d.get('pdf_count', 0)} 份）")
     _atomic_write_json(reg_path, registry, 'registry')
+    # 發布收據：這是「步驟 2.5 這一輪有沒有重新發布過」的唯一證據，由發布的人
+    # 自己寫下，不從 registry 的內容反推（三版錨點的歷史見
+    # permit_registry.write_receipt 的註解）。寫不出來不該把成功的提交變成失敗
+    # ——registry 已經原子換上去了——但也不可以無聲：收據沒前進的話，這一輪會被
+    # 判成「自稱成功卻沒確認到新版本」，計數維持原值而不是歸零。
+    try:
+        permit_registry.write_receipt(registry_path=reg_path,
+                                      permits=len(registry), now=now)
+    except Exception as e:                                          # noqa: BLE001
+        print(f"⚠️  發布收據寫不出來（{type(e).__name__}: {e}）"
+              f"——健檢的「名稱比對」這輪無法確認 registry 有沒有重新發布")
     return appended
 
 
@@ -1170,14 +1184,114 @@ def _write_url_404_csv(registry: dict, membership: 'ListMembership',
     print(f"📋 失效 URL 列管表已輸出 {out_path}（{summary}）")
 
 
-if __name__ == '__main__':
+#: 版本與筆數的讀法住在 `geobingan_sync.permit_registry`（只用標準庫），因為
+#: **健檢也要用同一份**——判準抄成兩份，產生端和消費端就會慢慢對不起來。
+#: 那支不匯入 requests／google 用戶端／dotenv，健檢才不必為了讀一個 JSON 而相依
+#: 整條 Google 線（Q-226，2026-12-31）。
+UNKNOWN_VERSION = permit_registry.UNKNOWN_VERSION
+registry_version = permit_registry.version
+registry_stats = permit_registry.stats
+
+
+#: 這一步的輪次帳本，和步驟 1.5 用的是**同一份**（`geobingan_sync.step_round`）。
+#: pending 回頭認定、版本確定才歸零那些規則是 2026-12-29 七輪外部審查打出來的，
+#: 複製第二份就一定會漂開（Q-226）。
+#: 帳本實例住在 `geobingan_sync/match_ledger.py`——健檢也要用同一個，而健檢不能
+#: import 這支（requests／google／dotenv）。四個判定者共用一份規則，見那支的檔頭。
+_LEDGER = match_ledger.LEDGER
+
+
+def begin_round(base: str = None, now=None, registry_path: str = None) -> dict:
+    """進比對之前**先把這一輪記成進行中**（寫前先記）。
+
+    和步驟 1.5 同一個理由：看門狗（`lib/watchdog.sh`）是對整個行程樹發 SIGTERM、
+    寬限後 SIGKILL，**卡死被殺掉時 try/except 兩條出口一條都不會走**，計數就不會
+    加——那盞燈對最該抓的那種卡死永遠不亮。
+    """
+    return _LEDGER.begin(base=base, now=now, version_source=registry_path,
+                         extra={'permits': None, 'named': None},
+                         reason='這一輪還沒跑完（行程被終止或當掉就會停在這裡）')
+
+
+def record_result(ok: bool, reason=None, began_with: int = None, base: str = None,
+                  now=None, registry_path: str = None, stats: dict = None,
+                  published_all: bool = False) -> dict:
+    """收尾：把這一輪的結論寫下來；分支見 `step_round.RoundLedger.conclude`。
+
+    這裡的「版本」是**發布收據**的身分，由 `commit_registry_with_deaths()` 在原子
+    換上 registry 之後寫下。`ok` 的意思是這一輪的 `build_registry()` 走完了；
+    `published_all` 的意思是「要跑的城市都發布過了」——發布完成之後才出錯時，
+    產物是新的，錯在別的地方（🔴 第四輪外部審查的第 5 項）。
+    """
+    return _LEDGER.conclude(ok=ok, reason=reason, began_with=began_with,
+                            extra=stats or registry_stats(registry_path),
+                            base=base, now=now, version_source=registry_path,
+                            published_all=published_all)
+
+
+def main(argv=None) -> int:
+    """步驟 2.5 的進入點。**失敗要留下紀錄，不是只印一行就算了。**
+
+    2026-12-31 之前這支沒有 `main()`：`__main__` 只是 `for city in cities:
+    build_registry(city=city)`，例外直接往外拋。於是那天 `riskmap.today` 兩次
+    ReadTimeout 之後，`run_weekly_sync.sh:378–380` 印一行「⚠️ 名稱比對失敗，使用
+    現有 registry 繼續」就往下走，而且**到此為止**——`permit_registry.json` 停在
+    12/29、整輪仍記 `success`、`sync_status` 的 `errors` 是 `None`、健檢完全沒有
+    這一項、快照趨勢還印「名稱覆蓋：→ 不變」。降級是對的，降級之後失聲不對
+    （Q-226）。
+
+    回傳碼維持原樣（失敗非零），這樣 shell 那一行 ⚠️ 照常印；差別只在現在同時
+    寫下了資料。
+    """
     import argparse
+    import traceback
     from geobingan_sync.city_config import get_cities_for_cli
 
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description='步驟 2.5：建案名稱交叉比對')
     parser.add_argument('--city', default=None, help='City ID or "all"')
-    args = parser.parse_args()
-
+    args = parser.parse_args(argv)
     cities = get_cities_for_cli(args.city)
-    for city in cities:
-        build_registry(city=city)
+
+    carried = begin_round().get('consecutive_failures')
+    # 這一輪發布了幾次＝收據序號前進了多少。**不拿版本字串前後比對**：版本在
+    # 「收據和 registry 對不上」時是 UNKNOWN，而 `UNKNOWN != '7@…'` 會把「開頭讀到
+    # UNKNOWN、拋例外之後讀回原本那份收據」誤判成發布過（🔴 第五輪第 1 項）。
+    seq0 = permit_registry.sequence()
+    done_cities = 0
+    try:
+        for city in cities:
+            build_registry(city=city)
+            done_cities += 1
+    except Exception as e:                                          # noqa: BLE001
+        # traceback 留著（步驟 1.5 那邊刻意不留）：那一步只包一個
+        # `scan_and_save()`，型別＋訊息就足以定位；`build_registry()` 是三百多行、
+        # 打三個外部來源的流程，少了 frame 就只知道「逾時」卻不知道逾時在哪一段。
+        # 走 stderr，所以它不會混進 stdout 的結論行，但仍會進 log（shell 是 2>&1）。
+        # 拋例外之前發布過幾次？（registry 與收據都已原子換上、之後寫 URL 404
+        # CSV 才失敗，就會落在這裡。）序號兩端都要讀得到才算數。
+        seq1 = permit_registry.sequence()
+        published = (seq1 - seq0) if isinstance(seq0, int) \
+            and isinstance(seq1, int) else 0
+        published_all = published >= len(cities)
+        traceback.print_exc()
+        fail = record_result(False, reason=f'{type(e).__name__}: {e}',
+                             began_with=carried, published_all=published_all)
+        print(f"❌ 建案名稱比對失敗: {type(e).__name__}: {e}")
+        if published_all:
+            print("   registry 已經全部更新完才出錯（發布收據有前進），"
+                  "所以不計入「連續幾輪沒更新」；但這一步仍算失敗。")
+        else:
+            print(f"   registry 這輪沒有更新（連續 {fail.get('consecutive_failures')} 輪）；"
+                  f"健檢的「名稱比對」連 2 輪轉 ⚠️、連 3 輪轉 ❌。")
+        return 1
+    done = record_result(True)
+    permits, named = done.get('permits'), done.get('named')
+    if isinstance(permits, int) and isinstance(named, int):
+        print(f"✅ 名稱比對完成：registry {permits} 筆、其中 {named} 筆有名稱")
+    else:
+        print("✅ 名稱比對完成（registry 筆數未取得）")
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

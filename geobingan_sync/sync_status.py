@@ -86,6 +86,53 @@ def format_inventory_line(inventory=_INVENTORY_NOT_GIVEN) -> str:
     return f'清單: ❌ 未更新（{reason}）{streak}'
 
 
+#: 和 `_INVENTORY_NOT_GIVEN` 同一個理由：沒傳與傳 None 是兩件不同的事。
+_MATCH_NOT_GIVEN = object()
+
+
+def format_match_line(match=_MATCH_NOT_GIVEN) -> str:
+    """執行摘要裡「比對」那一行（Q-226）。
+
+    為什麼摘要要有這一行：2026-12-31 10:00 那輪步驟 2.5 因 `riskmap.today` 兩次
+    ReadTimeout 失敗，摘要照樣只印「狀態: ✅ 成功」——2.5 刻意不拖垮整輪
+    （`run_weekly_sync.sh:378–380`），於是它的成敗在摘要裡**沒有任何欄位**，
+    要翻日誌第 1217 行才看得到。降級設計沒有錯，錯的是降級之後摘要跟著失聲，
+    和 2026-12-24 步驟 1.5 那次一模一樣（`pdf-sync/Z-1228-1`）。
+    """
+    if match is _MATCH_NOT_GIVEN:
+        return '比對: 未取得（呼叫端沒有提供步驟 2.5 的結果）'
+    if not isinstance(match, dict):
+        return '比對: 未取得（步驟 2.5 這輪沒有寫下結果，或本輪起點不明）'
+    # 🔴 第四輪外部審查的第 6 項：「做完了」和「確認發布過了」是兩件事，摘要
+    # 原本把它們當成同一件。兩個方向都會出事：
+    #   * registry 換上去了、但發布收據寫不出來 → `ok=True`、`republished=False`。
+    #     摘要印「✅ registry …」，而健檢那邊的連續次數**維持不動**（沒有確認到
+    #     新版本），於是一則警告可以跨過好幾輪成功的重建一直掛著，而每一輪的摘要
+    #     都說一切正常。
+    #   * 全部城市都發布完了、之後寫 URL 404 CSV 才失敗 → `ok=False`、
+    #     `republished=True`。印「❌ 未更新」是錯的，registry 明明是新的。
+    republished = match.get('republished')
+    permits, named = match.get('permits'), match.get('named')
+    if isinstance(permits, int) and isinstance(named, int):
+        counts = f'registry {permits:,} 筆、{named:,} 筆有名稱'
+    elif isinstance(permits, int):
+        counts = f'registry {permits:,} 筆（有名稱筆數未取得）'
+    else:
+        counts = 'registry 筆數未取得'
+    if match.get('ok'):
+        if republished:
+            return f'比對: ✅ {counts}'
+        return (f'比對: ⚠️ 已重建（{counts}），但沒有確認到新的發布紀錄'
+                '——健檢的「名稱比對」這輪不會解除既有的連續計數')
+    reason = match.get('reason') or '原因未記錄'
+    fails = match.get('consecutive_failures')
+    streak = f'，連續 {fails} 輪' if isinstance(fails, int) and fails > 1 else ''
+    if republished:
+        return (f'比對: ⚠️ registry 已更新（{counts}），'
+                f'但這一步在發布完成之後出錯（{reason}）')
+    return f'比對: ❌ 未更新（{reason}）{streak}'
+
+
 class SyncStatus:
     """同步狀態追蹤器"""
 
@@ -162,7 +209,8 @@ class SyncStatus:
                 failed_uploads: Optional[int] = 0,
                 error_message: Optional[str] = None,
                 duration_seconds: Optional[int] = None,
-                inventory=_INVENTORY_NOT_GIVEN):
+                inventory=_INVENTORY_NOT_GIVEN,
+                match=_MATCH_NOT_GIVEN):
         """
         標記執行結束並記錄結果
 
@@ -175,6 +223,8 @@ class SyncStatus:
             duration_seconds: 執行秒數（可由 shell 傳入，否則從檔案計算）
             inventory: 步驟 1.5（雲端硬碟清單）本輪的結果 dict；None＝步驟沒寫下
                 結果。只進摘要那一行，不進 stats——它不是整輪的成敗
+            match: 步驟 2.5（建案名稱比對）本輪的結果 dict；None＝步驟沒寫下
+                結果。同樣只進摘要那一行，不進 stats
         """
         end_time = datetime.now()
 
@@ -236,6 +286,36 @@ class SyncStatus:
         if error_message:
             history_entry["error"] = error_message
 
+        # 🔴 第一輪外部審查（Q-226）：**降級本身要留在歷史裡。**
+        # `state/step_result_*.json` 每輪覆寫，所以下一輪一跑完，「那天整輪 ✅
+        # 成功、但步驟 2.5 其實掛了」就再也查不出來——2026-12-31 那次是翻 22 週的
+        # log 才還原的。這裡只記成敗與原因，不動 `status` 也不進 `stats`：降級是
+        # 刻意的，整輪仍然算成功。同 `counts_unavailable` 的作法：留在歷史裡，
+        # 之後看趨勢時才知道那一格是什麼。
+        degraded = {}
+        for name, result, not_given in (
+                ('inventory', inventory, _INVENTORY_NOT_GIVEN),
+                ('match', match, _MATCH_NOT_GIVEN)):
+            if result is not_given:
+                continue              # 呼叫端沒提供這一步的結果：無從記錄
+            if result is None:
+                degraded[name] = {'unwritten': True}
+            elif isinstance(result, dict) and not result.get('ok'):
+                degraded[name] = {
+                    'reason': result.get('reason'),
+                    'consecutive_failures': result.get('consecutive_failures'),
+                    # 發布完成之後才出錯時產物是新的，歷史裡要分得出來
+                    'republished': bool(result.get('republished')),
+                }
+            elif isinstance(result, dict) and name == 'match' \
+                    and not result.get('republished'):
+                # 做完了、但沒有確認到新的發布紀錄（例如收據寫不出來）。整輪仍算
+                # 成功，但這件事要留在歷史裡——健檢的連續計數不會因為這一輪解除。
+                degraded[name] = {'reason': '沒有確認到新的發布紀錄',
+                                  'republished': False}
+        if degraded:
+            history_entry["degraded_steps"] = degraded
+
         self.data["history"].append(history_entry)
 
         # 保留最近 100 筆歷史
@@ -256,6 +336,7 @@ class SyncStatus:
         print(f"上傳 PDF: {_n(uploaded_pdfs)}")
         print(f"上傳失敗: {_n(failed_uploads)}")
         print(format_inventory_line(inventory))
+        print(format_match_line(match))
         if unavailable:
             print(f"⚠️ 以下計數本輪未取得（結果檔缺失或非本輪）: {'、'.join(unavailable)}")
         print(f"執行時間: {duration_minutes:.1f} 分鐘")

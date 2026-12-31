@@ -25,9 +25,11 @@ from datetime import datetime
 SYNC = 'sync'
 UPLOAD = 'upload'
 INVENTORY = 'inventory'
+MATCH = 'match'
 _BASE = './state'
 _FILES = {SYNC: 'step_result_sync.json', UPLOAD: 'step_result_upload.json',
-          INVENTORY: 'step_result_inventory.json'}
+          INVENTORY: 'step_result_inventory.json',
+          MATCH: 'step_result_match.json'}
 
 
 def path_for(step: str, base: str = None) -> str:
