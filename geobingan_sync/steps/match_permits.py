@@ -1073,6 +1073,17 @@ def commit_registry_with_deaths(registry: dict, prior_statuses: dict,
             for d in appended[:5]:
                 print(f"    {d['permit']} {d.get('name', '')}（{d.get('pdf_count', 0)} 份）")
     _atomic_write_json(reg_path, registry, 'registry')
+    # 發布收據：這是「步驟 2.5 這一輪有沒有重新發布過」的唯一證據，由發布的人
+    # 自己寫下，不從 registry 的內容反推（三版錨點的歷史見
+    # permit_registry.write_receipt 的註解）。寫不出來不該把成功的提交變成失敗
+    # ——registry 已經原子換上去了——但也不可以無聲：收據沒前進的話，這一輪會被
+    # 判成「自稱成功卻沒確認到新版本」，計數維持原值而不是歸零。
+    try:
+        permit_registry.write_receipt(registry_path=reg_path,
+                                      permits=len(registry), now=now)
+    except Exception as e:                                          # noqa: BLE001
+        print(f"⚠️  發布收據寫不出來（{type(e).__name__}: {e}）"
+              f"——健檢的「名稱比對」這輪無法確認 registry 有沒有重新發布")
     return appended
 
 

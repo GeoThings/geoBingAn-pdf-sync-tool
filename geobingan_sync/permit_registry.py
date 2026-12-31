@@ -11,8 +11,8 @@
 **不該為了讀一個 JSON 而去相依 Google 用戶端與 .env**——那等於讓安全網跟著最重
 的那條線一起倒。這裡只有 `json`。
 """
-import hashlib
 import json
+import os
 from datetime import datetime
 
 from geobingan_sync import step_round
@@ -41,88 +41,119 @@ def _load(path: str = None):
     return data, 'ok'
 
 
+def receipt_path(registry_path: str = None) -> str:
+    """發布收據的路徑——**和 registry 同一個目錄**。
+
+    刻意由 registry 路徑推導，不另外吃一個設定：測試或別的環境把 registry 指到
+    別處時，收據會自動跟著過去，不會有一邊讀 tmp、一邊讀正式 `state/` 的錯位。
+    """
+    base = registry_path or REGISTRY_FILE
+    root = base[:-5] if base.endswith('.json') else base
+    return f'{root}_receipt.json'
+
+
+def write_receipt(registry_path: str = None, permits=None, now=None, run=None):
+    """寫下這一次的發布收據。**由產生端在原子提交 registry 之後立刻寫。**
+
+    這是「步驟 2.5 這一輪到底有沒有重新發布過」的唯一證據。前兩版的錨點都是從
+    registry 的內容反推的，兩版都被外部審查打掉（🔴 第一、二、三輪）：
+
+    * `max(updated_at)`：被一筆未來的戳記釘死，之後每次成功重建版本都不動。
+    * 「排除未來戳記」：版本變成時間的函數，等到那筆戳記的時刻過去就看起來
+      「發布了新版本」，健檢在沒有任何重建發生的情況下轉綠（假平安）。
+    * 內容指紋：仍然是拿「內容相同」當「沒有發布過」。一次什麼都沒走訪到的成功
+      重建會被當成沒發布；反過來，別的工具（例如
+      `tools/cleanup_stale_folders.py --apply`）改到 registry 就會被當成發布過，
+      把真的連續失敗洗掉。
+
+    收據由發布那一刻的產生端寫下，所以它記的就是發布這件事本身——這正是本專案
+    「計數由產生端寫、不要從產物反推」那條規則（見 `step_results` 檔頭）。
+
+    `seq` 從前一張收據累加；收據被刪掉時從 1 重新算。重新算只會讓「版本沒有前進」
+    （計數維持原值、不歸零），不會製造假平安。
+    """
+    path = receipt_path(registry_path)
+    prev, state = _load(path)
+    seq = 0
+    if state == 'ok' and isinstance(prev.get('seq'), int) \
+            and not isinstance(prev.get('seq'), bool) and prev['seq'] > 0:
+        seq = prev['seq']
+    data = {
+        'seq': seq + 1,
+        'published_at': (now or datetime.now()).isoformat(),
+        'pid': os.getpid(),
+        # 哪一輪發布的（shell 注入的本輪起點）。只作記錄，判準不看它——它在手動
+        # 執行時本來就沒有。
+        'run': run if run is not None else (os.environ.get('SYNC_RUN_STARTED')
+                                           or None),
+        'permits': permits,
+    }
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    tmp = f'{path}.{os.getpid()}.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, path)
+    return data
+
+
 def version(path: str = None):
-    """registry 目前的「版本」——**內容指紋**（整份 registry 的 sha256 前 16 碼）。
+    """registry 目前的「版本」——**發布收據的身分**（`seq` ＋ 發布時刻）。
 
     回傳三種值，**三種必須分得開**（同 `refresh_pdf_inventory.published_scan`）：
-      * 字串              ＝ 目前的版本
-      * `None`            ＝ 確認還沒有版本（檔案不存在，或裡面一筆建案都沒有）
-      * `UNKNOWN_VERSION` ＝ 問不出版本（壞掉、權限、不是 dict，或算不出指紋）
+      * 字串              ＝ 目前這一版的身分
+      * `None`            ＝ 還沒有任何發布紀錄（收據不存在：新機器、新分支，
+        或這套收據上線後步驟 2.5 還沒成功過一次）
+      * `UNKNOWN_VERSION` ＝ 有收據但讀不出來（壞掉、權限、欄位不對）
 
-    為什麼是內容指紋，不是 `max(updated_at)`（🔴 第一、二輪外部審查各打掉一版）：
+    只比相等不比大小：時鐘往回跳也只會讓兩張收據的字串不同，不會讓「舊的看起來
+    比較新」。`seq` 讓同一微秒內的兩次發布也分得開。
 
-    * 第一版拿 `max(updated_at)`。`build_registry()` 只刷新**這一輪走訪到的**
-      建案，沒走訪到的保留原值，所以只要有一筆留存的 entry 帶著比較晚的戳記
-      （時鐘曾經跑太快就會這樣），`max()` 就被它釘死——之後每一次**成功**的重建
-      版本都不動，健檢會對著一份剛重建好的 registry 報「連續 N 輪沒更新」。
-    * 第二版改成「排除未來的戳記」。這更糟：版本變成**時間的函數**。registry
-      一個字都沒動，10:00 讀到 V1、11:00 就讀到那筆 10:30 的戳記——光是等時間過去
-      就看起來「發布了新版本」，於是一筆記著 V1 的失敗帳突然對不上，健檢在沒有
-      任何重建發生的情況下轉綠。這正是「假告警比漏報更傷」的反面：**假平安**。
-    * 內容指紋只取決於落在磁碟上的位元組：registry 沒動就不會變，動了就會變，
-      不受時鐘、時區、校時、mtime、未來戳記影響。`build_registry()` 每次成功都會
-      刷新走訪到的每一筆的 `updated_at`，所以成功的重建一定改到內容。
-
-    已知的限制：一次**什麼都沒走訪到**的成功重建（來源全空）內容不會變，看起來
-    像「沒有發布新版本」。那時走的是「自稱成功卻沒確認到新版本」那條——不加也不
-    歸零——所以不會製造假告警，只是不會替既有的連續次數解套。
-
-    不拿檔案 mtime：mtime 會因為別的程式碰同一個檔、校時、備份還原而改變，那不是
-    「有沒有重新比對過」的證據（同 `published_scan` 那段「不比寫入時間先後」）。
-
-    `{}`（檔案在、但一筆都沒有）刻意算「確認沒有版本」而不是「問不出來」：
-    registry 是用 `_atomic_write_json()` 原子替換的，所以讀到空 dict 代表真的空，
-    不會是寫到一半的半成品。
+    為什麼不從 registry 內容反推——見 `write_receipt` 的註解（三版錨點的歷史）。
     """
-    data, state = _load(path)
+    data, state = _load(receipt_path(path))
     if state == 'absent':
-        return None                   # 確認還沒有版本
+        return None                   # 還沒有任何發布紀錄
     if state == 'unreadable':
         return UNKNOWN_VERSION
-    if not data:
-        return None                   # 確認是空的
-    try:
-        blob = json.dumps(data, sort_keys=True, ensure_ascii=False,
-                          separators=(',', ':')).encode('utf-8')
-    except (TypeError, ValueError):                                 # noqa: BLE001
-        return UNKNOWN_VERSION        # 算不出指紋＝問不出版本，不可以當成沒有
-    return hashlib.sha256(blob).hexdigest()[:16]
+    seq, at = data.get('seq'), data.get('published_at')
+    if not isinstance(seq, int) or isinstance(seq, bool) \
+            or not isinstance(at, str) or not at.strip():
+        return UNKNOWN_VERSION        # 收據在、但內容不可用
+    return f'{seq}@{at.strip()}'
 
 
 def last_rebuilt(path: str = None, now=None):
-    """最近一次重建的時間。**只用來給人看，不當證據**（回 `datetime` 或 `None`）。
+    """最近一次發布的時間。**只用來給人看，不當證據**（回 `datetime` 或 `None`）。
 
-    判燈用的是 `version()` 的內容指紋；這個值只進健檢訊息裡那句「registry
-    YYYY-MM-DD 重建」。所以這裡可以放心解析時間字串——解析不出來就跳過，不會
-    因此影響任何計數。
+    判燈用的是 `version()`；這個值只進健檢訊息裡那句「registry YYYY-MM-DD 重建」。
+    讀的是收據自己寫的 `published_at`（一個值，不是掃全部 entry 取 max）。
 
-    🔴 第二輪外部審查的第 4 項：字面比大小會收下不合法與其實在未來的值
-    （`2026-12-31T09:99:99` 不合法；`2026-12-31T09:00:00-08:00` 在
-    `2026-12-31T10:00:00+08:00` 的字面比較下看起來比較早，實際上晚了 15 小時）。
-    所以這裡真的 `fromisoformat()` 解析、把帶時區的正規化成本機時間，再排除未來。
+    🔴 第三輪外部審查的第 8 項：解析要連範圍錯誤一起接住，`now` 帶時區也不能
+    讓它拋例外——這個值只是裝飾，不可以反過來把健檢變成一則例外錯誤。
     """
-    data, state = _load(path)
-    if state != 'ok' or not data:
+    data, state = _load(receipt_path(path))
+    if state != 'ok':
+        return None
+    stamp = data.get('published_at')
+    if not isinstance(stamp, str) or not stamp.strip():
+        return None
+    try:
+        when = datetime.fromisoformat(stamp.strip())
+    except (ValueError, TypeError, OverflowError, OSError):         # noqa: BLE001
         return None
     cutoff = now or datetime.now()
-    best = None
-    for entry in data.values():
-        if not isinstance(entry, dict):
-            continue
-        stamp = entry.get('updated_at')
-        if not isinstance(stamp, str) or not stamp.strip():
-            continue
-        try:
-            when = datetime.fromisoformat(stamp.strip())
-        except ValueError:
-            continue                  # 不合法的字串：跳過，不讓它冒充版本
+    try:
         if when.tzinfo is not None:
             when = when.astimezone().replace(tzinfo=None)
+        if cutoff.tzinfo is not None:
+            cutoff = cutoff.astimezone().replace(tzinfo=None)
         if when > cutoff:
-            continue                  # 未來的戳記不可能是「上次重建的時間」
-        if best is None or when > best:
-            best = when
-    return best
+            return None               # 未來：不可能是「上次發布的時間」
+    except (OverflowError, OSError, ValueError, TypeError):         # noqa: BLE001
+        return None
+    return when
 
 
 def stats(path: str = None) -> dict:
@@ -134,6 +165,10 @@ def stats(path: str = None) -> dict:
     data, state = _load(path)
     if state != 'ok':
         return {'permits': None, 'named': None}
-    entries = [e for e in data.values() if isinstance(e, dict)]
+    # 🔴 第三輪外部審查的第 3 項：`{"p": null}` 這種內容原本會回「1 筆、0 筆有
+    # 名稱」，健檢亮綠燈，而下游 `.get()` 在那個 None 上會炸。有 entry 不是 dict
+    # 就代表整份內容不可用——回 None（**未取得 ≠ 0**），健檢那邊會轉成 error。
+    if any(not isinstance(e, dict) for e in data.values()):
+        return {'permits': None, 'named': None}
     return {'permits': len(data),
-            'named': sum(1 for e in entries if e.get('name'))}
+            'named': sum(1 for e in data.values() if e.get('name'))}

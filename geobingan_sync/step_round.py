@@ -184,7 +184,12 @@ class RoundLedger:
                 # 城市 A 就被殺掉——下一輪開頭這裡直接回 0，兩輪失敗加那一輪全部
                 # 消失。對這種步驟，取得基準不該清掉有紀錄的失敗，所以跳過這條，
                 # 讓它走下面正常的加總（那邊的歸零本來就要求 `ok`）。
-                and not self.zero_requires_ok):
+                #
+                # 🔴 第三輪外部審查的第 1 項：但「那筆帳自己說成功」是例外——
+                # 那不是無法確認的輪次，是**記錄在案的成功**（成功發布、只是收尾
+                # 時讀不到版本）。原本無條件跳過會讓產生端算出 3 輪、健檢算出
+                # 0 輪，兩邊各說各話，接著一次失敗就變成「連續 4 輪」。
+                and not (self.zero_requires_ok and not prev.get('ok'))):
             # 🔴 第七輪外部審查：從「沒有基準」變成「讀得到版本」的那一刻，之前
             # 累積的那段**無法確認連續性**，不可以直接綁到這個版本上。被終止的
             # 那一輪也許其實已經成功了（無從得知），沿用舊帳就會對著一份剛更新的
@@ -206,7 +211,8 @@ class RoundLedger:
     # ── 寫 ────────────────────────────────────────────────────────────────
     def write(self, ok: bool, reason=None, fails: int = 0, pending: bool = False,
               version=None, version_known: bool = True, pid: int = None,
-              extra: dict = None, base: str = None, now=None) -> dict:
+              extra: dict = None, base: str = None, now=None,
+              republished: bool = False) -> dict:
         """原子寫入這一輪的帳。回寫進去的那份 dict（呼叫端要印連續輪數）。"""
         from geobingan_sync import step_results
         payload = {
@@ -215,6 +221,11 @@ class RoundLedger:
             # 會把一個已經有結論的輪次再算一次。
             'pending': bool(pending) and not ok,
             'consecutive_failures': fails,
+            # 這一輪有沒有**確認產物重新發布過**。消費端（快照趨勢、週報）要讀
+            # 這個欄位，不要自己從 `ok` 再推一次——推第二次就會和帳本漂開
+            # （🔴 第三輪外部審查的第 2 項：帳本判定「沒發布、維持 3 輪」，快照
+            # 卻只看 `ok` 就說「這輪是新的」，兩個出口互相矛盾）。
+            'republished': bool(republished),
             # 版本沿用開頭那次讀到的值，並用 known_field 標明那個值確不確定。
             self.version_field: None if version is UNKNOWN_VERSION else version,
             self.known_field: bool(version_known) and version is not UNKNOWN_VERSION,
@@ -301,4 +312,5 @@ class RoundLedger:
             fails = began_with + 1
         value, known = self.resolve_version(version, prev)
         return self.write(ok=ok, reason=reason, fails=fails, base=base, now=now,
-                          version=value, version_known=known, extra=extra)
+                          version=value, version_known=known, extra=extra,
+                          republished=bool(confirmed or unverifiable_success))

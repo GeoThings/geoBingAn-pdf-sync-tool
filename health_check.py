@@ -774,27 +774,33 @@ def check_name_registry(registry_path=None, result_base=None):
     stats = permit_registry.stats(registry_path)
     permits, named = stats.get('permits'), stats.get('named')
 
-    if version is None and permits in (None, 0):
+    if not isinstance(permits, int):
         return 'error', ('找不到或讀不到建案名稱 registry'
                          f'（{registry_path or permit_registry.REGISTRY_FILE}）'
-                         '——步驟 3 的監測追蹤報告會拿不到建案名稱，'
+                         '——步驟 3 的監測追蹤報告會拿不到建案名稱（未取得 ≠ 0），'
                          '請跑 python3 -m geobingan_sync.steps.match_permits')
-    if not isinstance(permits, int):
-        return 'error', ('建案名稱 registry 內容不可用（讀不出筆數）'
-                         '——步驟 3 的監測追蹤報告會拿不到建案名稱（未取得 ≠ 0）')
+    if permits == 0:
+        return 'error', ('建案名稱 registry 是空的——步驟 3 的監測追蹤報告'
+                         '會拿不到任何建案名稱，'
+                         '請跑 python3 -m geobingan_sync.steps.match_permits')
 
     named_part = f'、其中 {named} 筆有名稱' if isinstance(named, int) else ''
-    if isinstance(version, str):
-        # 版本是內容指紋（給機器比對的），人要看的日期另外取——那個值只進訊息，
-        # 不參與任何判斷（見 permit_registry.last_rebuilt）。
-        rebuilt = permit_registry.last_rebuilt(registry_path)
-        when = f'{rebuilt:%Y-%m-%d} 重建、' if rebuilt else ''
-        base = f'registry {when}{permits} 筆{named_part}'
-    else:
-        # 問不出版本＝絕對判準這段期間不作數，要講出來而不是靜靜地當作正常。
+    if version is None:
+        # 還沒有任何發布紀錄（收據不存在）。**不出聲**——同「結果檔不存在 →
+        # 不出聲」：新機器、新分支，或這套收據剛上線、步驟 2.5 還沒成功發布過
+        # 一次，都會長這樣，拿它當失敗等於一上線就紅。
+        return 'ok', (f'registry {permits} 筆{named_part}（還沒有發布紀錄，'
+                      '步驟 2.5 下次成功發布後才開始算「連續幾輪沒更新」）')
+    if not isinstance(version, str):
+        # 收據在、但讀不出來＝絕對判準這段期間不作數，要講出來而不是當作正常。
         return 'warning', (f'registry {permits} 筆{named_part}，'
-                           '但問不出它的版本（entry 裡沒有可用的 updated_at）'
-                           '——「連續幾輪沒更新」這條判準在版本恢復可讀之前不作數')
+                           '但發布收據讀不出來——「連續幾輪沒更新」這條判準'
+                           '在它恢復可讀之前不作數')
+    # 版本是收據的身分（給機器比對相等用），人要看的日期另外取——那個值只進
+    # 訊息，不參與任何判斷（見 permit_registry.last_rebuilt）。
+    rebuilt = permit_registry.last_rebuilt(registry_path)
+    when = f'{rebuilt:%Y-%m-%d} 發布、' if rebuilt else ''
+    base = f'registry {when}{permits} 筆{named_part}'
 
     fails, fail_reason, counter_problem = _match_failure_streak(
         result_base, current_version=version)

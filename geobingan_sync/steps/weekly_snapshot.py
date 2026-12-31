@@ -76,7 +76,13 @@ def _registry_fresh_this_round():
 
     為什麼快照要記這件事（Q-226）：快照裡的 `named_permits`、`api_matched`、
     `alerts_confirmed` 三個數字**全部來自 registry**（步驟 2.5 寫的），其餘
-    `total_permits`／`total_pdfs`／`total_ai` 來自 mapping（步驟 1 寫的）。
+    `total_permits`／`total_pdfs`／`total_ai` 來自 `permit_system_mapping.json`。
+
+    🔴 第三輪外部審查的第 9 項（既有問題，刻意不在這支處理）：mapping 是**步驟
+    3** 寫的，而快照跑在步驟 3 之前（`run_weekly_sync.sh:383` vs `:406`），所以
+    那三個數字其實慢一輪——這支 PR 只負責讓 registry 那一側說實話，mapping 那一側
+    的新鮮度要另外追（已登記成待辦）。`alerts_confirmed` 同時吃兩邊（registry 的
+    `live_alerts` ＋ mapping 的 `system_count`），所以它歸在 registry 這一側。
     2026-12-31 10:00 那輪步驟 2.5 失敗、registry 停在 12/29，於是趨勢那段印出
     「名稱覆蓋：→ 不變」「監測警戒：→ 不變」——那個「不變」是**資料沒更新**造成
     的，不是現實沒變。讀的人會當成一切正常，那比不印還糟。
@@ -100,7 +106,11 @@ def _registry_fresh_this_round():
     data = step_results.read(step_results.MATCH, not_before=not_before)
     if not isinstance(data, dict):
         return 'unwritten'            # 有起點卻沒有結果：那本身就不正常
-    return bool(data.get('ok'))
+    # 🔴 第三輪外部審查的第 2 項：讀帳本**記下來的判定**，不要自己從 `ok` 再推
+    # 一次。只看 `ok` 的話，一次「自稱成功、但確認不到重新發布」的輪次會讓帳本
+    # 維持連續失敗、快照卻說這輪是新的——兩個出口互相矛盾。
+    # （`step_result_match.json` 是這支 PR 才有的檔，沒有舊版相容問題。）
+    return bool(data.get('republished'))
 
 
 def save_snapshot():
@@ -146,6 +156,30 @@ def save_snapshot():
     return snapshot
 
 
+def snapshot_for_report():
+    """報表用：今天已經有快照就沿用，沒有才存一份。
+
+    🔴 第三輪外部審查的第 6 項：週報與週五摘要都會呼叫 `save_snapshot()`，而
+    週五下午那支（`run_friday_report.sh`）沒有本輪起點，於是它會把早上記下來的
+    `registry_fresh` 覆寫成「不知道」——那一天**已知的失敗狀態就此消失**。
+
+    報表是把已經量好的東西呈現出來，不是一次新的量測；把本輪起點塞給它也不對
+    （那會把下午的執行說成一輪新的量測）。所以這裡沿用。
+    """
+    today = datetime.now().strftime('%Y-%m-%d')
+    path = Path(SNAPSHOT_DIR) / f'{today}.json'
+    if path.exists():
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                print(f"📸 沿用今天已存的快照: {path}")
+                return data
+        except Exception as e:                                      # noqa: BLE001
+            print(f"⚠️  今天的快照讀不出來（{type(e).__name__}: {e}）——重新存一份")
+    return save_snapshot()
+
+
 def get_previous_snapshot():
     """取得最近一次的快照"""
     if not os.path.exists(SNAPSHOT_DIR):
@@ -178,6 +212,10 @@ def compute_diff(current, previous):
         'named_change': current['named_permits'] - previous['named_permits'],
         'alerts_change': current['alerts_confirmed'] - previous['alerts_confirmed'],
         'registry_fresh': current.get('registry_fresh'),
+        # 🔴 第三輪外部審查的第 7 項：**兩端都要可用**。昨天那份快照如果是用
+        # 沒重建的 registry 算出來的，今天就算成功重建，相減出來的也不是
+        # 「昨天到今天的變化」。基準端的狀態要一起帶著走。
+        'prev_registry_fresh': previous.get('registry_fresh'),
     }
     return diff
 
@@ -197,6 +235,9 @@ def format_diff(diff):
     # （步驟 1），不受步驟 2.5 影響，照常印。
     def registry_arrow(n):
         state = diff.get('registry_fresh')
+        if state is True and diff.get('prev_registry_fresh') is not True:
+            # 這一端是新的、基準那一端不是：相減的結果不是真正的變化量。
+            return '未更新（上一輪的基準不是用重建過的 registry 算的）'
         if state is False:
             return '未更新（步驟 2.5 這輪沒重建 registry，數字沿用上一輪）'
         if state is True:
