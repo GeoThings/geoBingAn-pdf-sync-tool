@@ -1173,7 +1173,7 @@ class TestTheTrendMustNotSayUnchangedWhenItIsStale:
         """建案數／雲端報告／AI 分析來自 mapping，不受步驟 2.5 影響。
 
         （mapping 自己慢一輪是另一件事——步驟 3 寫它，而快照跑在步驟 3 之前，
-        見 Q-227；這支 PR 只負責 registry 那一側說實話。）
+        見 Q-233；這支 PR 只負責 registry 那一側說實話。）
         """
         from geobingan_sync.steps.weekly_snapshot import format_diff
         out = format_diff(self._diff(registry_fresh=False))

@@ -241,7 +241,7 @@ tr:nth-child(even) {{ background: #fafafa; }}
         html += f'<td style="border:none;padding:4px 12px">雲端 {arrow(trend["pdfs_change"])}</td>'
         html += f'<td style="border:none;padding:4px 12px">AI {arrow(trend["ai_change"])}</td>'
         # 「警戒」來自 registry（步驟 2.5 寫的），其餘三格來自 mapping
-        # （步驟 3 寫的，而快照跑在步驟 3 之前——那一側慢一輪，見 Q-227）。
+        # （步驟 3 寫的，而快照跑在步驟 3 之前——那一側慢一輪，見 Q-233）。
         # 🔴 第二輪外部審查的第 5 項：這裡原本直接印箭頭，於是步驟 2.5 失敗、
         # registry 停在上一輪時，週報 PDF 上會印一個「警戒 0」——跟快照趨勢當初
         # 印「→ 不變」是同一種謊，只是換了一個出口。
