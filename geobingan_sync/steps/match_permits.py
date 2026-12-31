@@ -1188,22 +1188,10 @@ _LEDGER = step_round.RoundLedger(
     step=step_results.MATCH,
     version_field='registry_version', known_field='version_known',
     read_version=registry_version,
-    label='步驟 2.5', lamp='名稱比對')
-
-
-def registry_stats(path: str = None) -> dict:
-    """摘要與健檢要的兩個數字。讀不出來一律 None（**未取得 ≠ 0**）。"""
-    target = path or REGISTRY_FILE
-    try:
-        with open(target, encoding='utf-8') as f:
-            data = json.load(f)
-    except Exception:                                               # noqa: BLE001
-        return {'permits': None, 'named': None}
-    if not isinstance(data, dict):
-        return {'permits': None, 'named': None}
-    entries = [e for e in data.values() if isinstance(e, dict)]
-    return {'permits': len(data),
-            'named': sum(1 for e in entries if e.get('name'))}
+    label='步驟 2.5', lamp='名稱比對',
+    # 這一步的產物由多次寫入組成（逐城市各存一次檔），所以「版本前進了」不足以
+    # 證明這一輪完成了——見 step_round.RoundLedger 的 zero_requires_ok。
+    zero_requires_ok=True)
 
 
 def begin_round(base: str = None, now=None, registry_path: str = None) -> dict:

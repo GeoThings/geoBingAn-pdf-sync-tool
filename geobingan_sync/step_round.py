@@ -122,7 +122,7 @@ class RoundLedger:
 
     def __init__(self, step: str, version_field: str, known_field: str,
                  read_version, label: str, lamp: str,
-                 reason_max: int = REASON_MAX):
+                 reason_max: int = REASON_MAX, zero_requires_ok: bool = False):
         self.step = step
         self.version_field = version_field
         self.known_field = known_field
@@ -130,6 +130,15 @@ class RoundLedger:
         self.label = label            # 例如「步驟 1.5」，只用在訊息裡
         self.lamp = lamp              # 對應的健檢項目名稱，只用在訊息裡
         self.reason_max = reason_max
+        # 🔴 第一輪外部審查（Q-226）：產物由**多次寫入**組成的步驟要設 True。
+        # 步驟 1.5 的產物是一次原子發布，所以「版本前進了」本身就是「這一輪確實
+        # 發布過」的證據，與呼叫端自稱成功與否無關（維持 False＝原本的語意）。
+        # 步驟 2.5 不是：`main()` 是 `for city in cities: build_registry(city)`，
+        # 每個城市各存一次檔。城市 A 存完、城市 B 拋例外時版本已經前進，於是
+        # `record_result(False)` 會把連續失敗寫成 0——B 的名稱一直是舊的，摘要每輪
+        # 都報失敗，健檢卻永遠綠燈。設 True 之後，失敗的那一輪不論版本有沒有動
+        # 都不歸零（只有「確認發布」＋「這一步自己說成功」同時成立才歸零）。
+        self.zero_requires_ok = zero_requires_ok
 
     # ── 讀 ────────────────────────────────────────────────────────────────
     def previous(self, base: str = None) -> dict:
@@ -176,9 +185,13 @@ class RoundLedger:
             return 0
         if prev.get('pending') and round_is_over(prev):
             fails += 1
-        if (prev and version is not UNKNOWN_VERSION
-                and prev.get(self.known_field, True)
-                and prev.get(self.version_field) != version):
+        version_moved = (prev and version is not UNKNOWN_VERSION
+                         and prev.get(self.known_field, True)
+                         and prev.get(self.version_field) != version)
+        # 🔴 第一輪外部審查（Q-226）：`zero_requires_ok` 的步驟在這裡也要收緊，
+        # 否則「被看門狗殺掉前城市 A 已經存檔」一樣會在下一輪開頭被歸零。對這種
+        # 步驟，版本前進只有在**那一筆紀錄自己說成功**時才算連續斷掉。
+        if version_moved and (prev.get('ok') or not self.zero_requires_ok):
             return 0                  # 兩邊都確定且不同＝中間成功產出過，連續斷掉
         return fails
 
@@ -263,7 +276,10 @@ class RoundLedger:
             began_with = self.concluded_failures(prev, version)
 
         confirmed = (version is not UNKNOWN_VERSION and began_known
-                     and version != began_version)
+                     and version != began_version
+                     # 見 `zero_requires_ok`：產物由多次寫入組成時，版本前進只能
+                     # 證明「有一部分發布了」，不能證明這一輪完成了。
+                     and (ok or not self.zero_requires_ok))
         # 🔴 第七輪外部審查：沒有基準可比的時候，原本連「這一步自己說成功了、而且
         # 現在讀得到版本」都不歸零——於是一個**真的產出了新版本**的輪次會被寫成
         # 「連續 2 輪沒更新」，健檢對著一份剛更新的產物報假告警。

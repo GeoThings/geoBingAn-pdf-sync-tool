@@ -81,18 +81,25 @@ def _registry_fresh_this_round():
     「名稱覆蓋：→ 不變」「監測警戒：→ 不變」——那個「不變」是**資料沒更新**造成
     的，不是現實沒變。讀的人會當成一切正常，那比不印還糟。
 
-    `None`（不知道）維持原本的印法：直接跑 CLI 時沒有 `SYNC_RUN_STARTED`，
-    拿不到本輪邊界就不該猜，而新判準在步驟 2.5 用新版跑過一輪之前也本來就該
-    保持安靜（同 `_inventory_failure_streak` 的「檔案不存在 → 不出聲」）。
+    回四種值，**「不知道」不可以沿用原本的印法**（🔴 第一輪外部審查，Q-226：
+    原本 `None` 走一般箭頭，於是「有本輪起點、但步驟 2.5 連結果都沒寫下來」
+    ——例如模組匯入就失敗、根本沒進 `begin_round()`——照樣會印出「名稱覆蓋：
+    → 不變」，正是這支 PR 在修的那個假安心。更糟的是我原本還寫了一筆測試去
+    保護那個印法）：
+
+      * `True`         ＝ 這一輪重建過
+      * `False`        ＝ 這一輪步驟 2.5 回報失敗
+      * `'unwritten'`  ＝ 有本輪起點，但這一輪沒有結果可讀（異常）
+      * `None`         ＝ 沒有本輪起點（直接跑 CLI），無從判斷
     """
     from geobingan_sync import step_results
     not_before = step_results.parse_run_started(
         os.environ.get('SYNC_RUN_STARTED', ''))
     if not_before is None:
-        return None
+        return None                   # 沒有本輪起點
     data = step_results.read(step_results.MATCH, not_before=not_before)
     if not isinstance(data, dict):
-        return None
+        return 'unwritten'            # 有起點卻沒有結果：那本身就不正常
     return bool(data.get('ok'))
 
 
@@ -189,9 +196,16 @@ def format_diff(diff):
     # ——那個「不變」是資料沒更新造成的假安心（Q-226）。其餘三行來自 mapping
     # （步驟 1），不受步驟 2.5 影響，照常印。
     def registry_arrow(n):
-        if diff.get('registry_fresh') is False:
+        state = diff.get('registry_fresh')
+        if state is False:
             return '未更新（步驟 2.5 這輪沒重建 registry，數字沿用上一輪）'
-        return arrow(n)
+        if state is True:
+            return arrow(n)
+        # 不知道就說不知道：這兩個數字全部來自 registry，而這一輪有沒有重建過
+        # 問不出來時，「不變」是沒有根據的（🔴 第一輪外部審查，Q-226）。
+        if state == 'unwritten':
+            return '更新狀態未取得（步驟 2.5 這輪沒寫下結果，數字可能沿用上一輪）'
+        return '更新狀態未取得（沒有本輪起點，無法判斷 registry 有沒有重建）'
 
     lines = [
         f"📊 趨勢分析（{diff['period']}）",

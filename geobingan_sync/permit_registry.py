@@ -12,6 +12,7 @@
 的那條線一起倒。這裡只有 `json`。
 """
 import json
+from datetime import datetime
 
 from geobingan_sync import step_round
 
@@ -39,7 +40,7 @@ def _load(path: str = None):
     return data, 'ok'
 
 
-def version(path: str = None):
+def version(path: str = None, now=None):
     """registry 目前的「版本」——全部 entry 裡最新的那個 `updated_at`。
 
     回傳三種值，**三種必須分得開**（同 `refresh_pdf_inventory.published_scan`）：
@@ -69,7 +70,17 @@ def version(path: str = None):
         return None                   # 確認是空的
     stamps = [e.get('updated_at') for e in data.values() if isinstance(e, dict)]
     stamps = [s for s in stamps if isinstance(s, str) and s.strip()]
-    return max(stamps) if stamps else UNKNOWN_VERSION
+    # 🔴 第一輪外部審查（Q-226）：**未來的戳記要排除**。`build_registry()` 只會
+    # 刷新這一輪走訪到的建案，沒走訪到的保留原值；所以只要有一筆留存的 entry 帶著
+    # 比現在還晚的時間（時鐘曾經跑太快、之後被校正回來就會這樣），`max()` 就被它
+    # 釘死——之後每一次**成功**的重建版本都不動，於是「自稱成功卻沒確認到新版本」
+    # 那條分支會一直沿用舊計數，健檢對著一份剛重建好的 registry 報「連續 N 輪沒
+    # 更新」。假告警比漏報更傷。
+    cutoff = (now or datetime.now()).isoformat()
+    usable = [s for s in stamps if s <= cutoff]
+    # 有戳記、但全都在未來＝這些值不可信，算「問不出版本」而不是「沒有版本」
+    # （壓成 None 的話，下一輪會把它讀成版本變動而把連續失敗次數洗掉）。
+    return max(usable) if usable else UNKNOWN_VERSION
 
 
 def stats(path: str = None) -> dict:

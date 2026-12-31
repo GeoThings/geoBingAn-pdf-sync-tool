@@ -120,6 +120,29 @@ class TestTheRegistryVersion:
         reg_path.write_text(json.dumps(data), encoding='utf-8')
         assert permit_registry.version(str(reg_path)) == V2
 
+    def test_a_future_stamp_does_not_pin_the_version(self, reg_path):
+        """🔴 第一輪外部審查的第 3 項：留存 entry 帶著未來的戳記會把 max() 釘死。
+
+        `build_registry()` 只刷新這一輪走訪到的建案，沒走訪到的保留原值。所以
+        一筆時鐘跑太快時寫下的戳記會讓之後每一次**成功**重建版本都不動，健檢
+        對著一份剛重建好的 registry 報「連續 N 輪沒更新」。
+        """
+        data = _registry(V1)
+        data['114建字第9999號'] = {'name': 'z', 'updated_at': '2099-01-01T00:00:00'}
+        reg_path.write_text(json.dumps(data), encoding='utf-8')
+        assert permit_registry.version(str(reg_path), now=NOW) == V1
+        # 重建之後版本要看得出前進（修正前兩次都回 2099-01-01T00:00:00）
+        data.update(_registry(V2))
+        reg_path.write_text(json.dumps(data), encoding='utf-8')
+        assert permit_registry.version(str(reg_path), now=NOW) == V2
+
+    def test_only_future_stamps_is_unknown_not_absent(self, reg_path):
+        """全部都在未來＝這些值不可信＝問不出版本（壓成 None 會洗掉計數）。"""
+        reg_path.write_text(json.dumps(_registry('2099-01-01T00:00:00')),
+                            encoding='utf-8')
+        assert permit_registry.version(str(reg_path), now=NOW) \
+            is step_round.UNKNOWN_VERSION
+
     def test_the_version_does_not_come_from_the_file_mtime(self, reg_path):
         """改 mtime 不可以改變版本——別的程式碰同一個檔、校時、備份還原都會動 mtime。"""
         reg_path.write_text(json.dumps(_registry(V1)), encoding='utf-8')
@@ -154,6 +177,17 @@ class TestTheLedgerIsSharedWithStepOneAndAHalf:
         assert match_permits._LEDGER.__class__ is step_round.RoundLedger
         assert refresh_pdf_inventory._LEDGER.__class__ is step_round.RoundLedger
         assert match_permits._LEDGER is not refresh_pdf_inventory._LEDGER
+
+    def test_the_producer_and_the_lamp_share_one_stats_reader(self):
+        """🔴 第一輪外部審查的第 5 項：我加的別名被同名函式整個遮蔽掉了。
+
+        `registry_stats = permit_registry.stats` 之後十幾行就是一個
+        `def registry_stats(...)`，行為雖然一樣，但「產生端與健檢共用同一份判準」
+        這句話是假的——commit 訊息和架構文件都這樣寫了。
+        """
+        from geobingan_sync.steps import match_permits
+        assert match_permits.registry_stats is permit_registry.stats
+        assert match_permits.registry_version is permit_registry.version
 
     def test_the_two_steps_write_to_different_files(self):
         assert step_results.path_for(step_results.MATCH) != \
@@ -242,6 +276,97 @@ class TestTheCounterCountsRounds:
         out = match_permits.begin_round(base=str(tmp_path), now=NOW,
                                         registry_path=str(reg_path))
         assert out['consecutive_failures'] == 2
+
+
+class TestPartialCityPublication:
+    """🔴 第一輪外部審查的第 1 項：產物由**多次寫入**組成時，版本前進不等於完成。
+
+    `main()` 是 `for city in cities: build_registry(city=city)`，而
+    `build_registry()` 每次呼叫結尾都各存一次檔。城市 A 存完、城市 B 逾時時版本
+    已經前進，原本的規則（版本一動就歸零，與 ok 無關）會把連續失敗寫成 0——
+    摘要每一輪都報失敗，健檢卻永遠綠燈，B 的名稱一直是舊的。
+
+    目前 cities.json 只開了台北，所以這是潛伏的；開第二個城市那天才會現形，
+    而且現形的方式是「一盞永遠不亮的燈」，沒有人會發現。
+    """
+
+    def _two_cities(self, monkeypatch):
+        import geobingan_sync.city_config as cc
+        monkeypatch.setattr(cc, 'get_cities_for_cli',
+                            lambda arg: [{'id': 'taipei'}, {'id': 'tainan'}])
+
+    def test_city_b_failing_after_city_a_published_still_counts(
+            self, monkeypatch, reg_path, tmp_path):
+        from geobingan_sync.steps import match_permits
+        self._two_cities(monkeypatch)
+        monkeypatch.setattr(step_results, '_BASE', str(tmp_path))
+        reg_path.write_text(json.dumps(_registry(V1)), encoding='utf-8')
+        seen = []
+
+        def per_city(city=None):
+            seen.append(city)
+            if len(seen) == 1:
+                # 城市 A 成功：registry 原子寫回去，版本前進
+                reg_path.write_text(json.dumps(_registry(V2)), encoding='utf-8')
+                return
+            raise RuntimeError('ReadTimeout: riskmap.today')
+        monkeypatch.setattr(match_permits, 'build_registry', per_city)
+
+        assert match_permits.main([]) == 1
+        data = step_results.read_carryover(step_results.MATCH, base=str(tmp_path))
+        assert data['consecutive_failures'] == 1      # 修正前是 0
+        assert data['registry_version'] == V2
+
+    def test_it_keeps_adding_up_until_the_lamp_turns(self, monkeypatch, reg_path,
+                                                     tmp_path):
+        """連續兩輪都是「A 成功、B 逾時」→ 健檢要轉 ⚠️（原本永遠綠燈）。"""
+        from geobingan_sync.steps import match_permits
+        self._two_cities(monkeypatch)
+        monkeypatch.setattr(step_results, '_BASE', str(tmp_path))
+        reg_path.write_text(json.dumps(_registry(V1)), encoding='utf-8')
+        V3 = '2026-12-31T10:30:00.000000'
+        stamps = [V2, V3]
+
+        def per_city(city=None):
+            # city 是 resolve_city() 的 dict（build_registry(city: dict)），
+            # 不是 id 字串——替身要長得跟正式呼叫一樣。
+            if city.get('id') == 'taipei':
+                reg_path.write_text(json.dumps(_registry(stamps.pop(0))),
+                                    encoding='utf-8')
+                return
+            raise RuntimeError('ReadTimeout: riskmap.today')
+        monkeypatch.setattr(match_permits, 'build_registry', per_city)
+
+        assert match_permits.main([]) == 1
+        assert match_permits.main([]) == 1
+        data = step_results.read_carryover(step_results.MATCH, base=str(tmp_path))
+        assert data['consecutive_failures'] == 2
+        # 而且計數記的版本就是現在這一版，所以健檢會採信它
+        assert data['registry_version'] == V3
+        status, msg = health_check.check_name_registry(
+            registry_path=str(reg_path), result_base=str(tmp_path))
+        assert status == 'warning' and '連續 2 輪' in msg
+
+    def test_a_killed_partial_round_is_counted_by_the_next_one(
+            self, monkeypatch, reg_path, tmp_path):
+        """同一個洞在**下一輪開頭**也有：被看門狗殺掉前城市 A 已經存過檔。"""
+        from geobingan_sync.steps import match_permits
+        reg_path.write_text(json.dumps(_registry(V2)), encoding='utf-8')
+        _write_result(tmp_path, consecutive_failures=1, registry_version=V1,
+                      pending=True, pid=999999, ok=False)
+        out = match_permits.begin_round(base=str(tmp_path), now=NOW,
+                                        registry_path=str(reg_path))
+        assert out['consecutive_failures'] == 2      # 修正前是 0
+
+    def test_step_one_and_a_half_keeps_the_original_rule(self):
+        """反向對照：步驟 1.5 的產物是**一次原子發布**，語意刻意不改。
+
+        那邊「版本前進了」本身就是「這一輪確實發布過」的證據（七輪審查打出來的
+        結論），不該因為這支 PR 而變嚴。
+        """
+        from geobingan_sync.steps import match_permits, refresh_pdf_inventory
+        assert refresh_pdf_inventory._LEDGER.zero_requires_ok is False
+        assert match_permits._LEDGER.zero_requires_ok is True
 
 
 class TestTheStepEntryPoint:
@@ -502,11 +627,31 @@ class TestTheTrendMustNotSayUnchangedWhenItIsStale:
         out = format_diff(self._diff(registry_fresh=True))
         assert '名稱覆蓋：→ 不變' in out
 
-    def test_an_unknown_state_keeps_the_old_wording(self):
-        """手動跑 CLI 沒有本輪邊界，不知道就不要猜（新判準先保持安靜）。"""
+    def test_no_round_boundary_is_reported_as_unknown(self):
+        """🔴 第一輪外部審查：**我原本寫了一筆測試去保護錯誤的印法。**
+
+        原本「不知道」走一般箭頭，理由寫成「不知道就不要猜」。可是印「→ 不變」
+        本身就是在猜——而且猜的正是這支 PR 要消滅的那個假安心。不知道要說不知道。
+        """
         from geobingan_sync.steps.weekly_snapshot import format_diff
         out = format_diff(self._diff())
-        assert '名稱覆蓋：→ 不變' in out
+        assert '名稱覆蓋：更新狀態未取得（沒有本輪起點' in out
+        assert '監測警戒：更新狀態未取得（沒有本輪起點' in out
+        assert '不變' not in out.split('名稱覆蓋')[1].split('\n')[0]
+
+    def test_a_round_with_no_result_at_all_is_reported_as_unknown(self):
+        """有本輪起點卻讀不到結果（例如模組匯入就失敗，根本沒進 begin_round）。"""
+        from geobingan_sync.steps.weekly_snapshot import format_diff
+        out = format_diff(self._diff(registry_fresh='unwritten'))
+        assert '名稱覆蓋：更新狀態未取得（步驟 2.5 這輪沒寫下結果' in out
+        assert '監測警戒：更新狀態未取得（步驟 2.5 這輪沒寫下結果' in out
+
+    def test_the_mapping_sourced_lines_stay_normal_when_unknown(self):
+        """不知道只影響來自 registry 的兩行，來自 mapping 的三行照常。"""
+        from geobingan_sync.steps.weekly_snapshot import format_diff
+        out = format_diff(self._diff(registry_fresh='unwritten'))
+        assert '雲端報告：↑21' in out
+        assert '建案數：→ 不變' in out
 
     def test_the_snapshot_records_the_state(self, monkeypatch, tmp_path):
         from geobingan_sync.steps import weekly_snapshot
@@ -528,7 +673,8 @@ class TestTheTrendMustNotSayUnchangedWhenItIsStale:
         stale = json.loads(path.read_text())
         stale['generated_at'] = datetime(2026, 12, 30, 10, 0).isoformat()
         path.write_text(json.dumps(stale), encoding='utf-8')
-        assert weekly_snapshot._registry_fresh_this_round() is None
+        # 有本輪起點、卻沒有屬於這一輪的結果：是異常，不是「沒有邊界」那種不知道
+        assert weekly_snapshot._registry_fresh_this_round() == 'unwritten'
 
     def test_without_a_round_boundary_it_is_unknown(self, monkeypatch, tmp_path):
         from geobingan_sync.steps import weekly_snapshot
@@ -602,6 +748,46 @@ class TestTheWholeLineReachesTheSummary:
                         datetime(2026, 12, 31, 10, 12), '2026-12-31T10:00:06')
         assert '比對: 未取得（步驟 2.5 這輪沒有寫下結果，或本輪起點不明）' in out
 
+    def _history(self, tmp_path):
+        return json.loads((tmp_path / 'sync_status.json').read_text(
+            encoding='utf-8'))['history'][-1]
+
+    def test_the_degradation_is_kept_in_the_history(self, monkeypatch, capsys,
+                                                    tmp_path):
+        """🔴 第一輪外部審查的第 4 項：摘要只印在 stdout，歷史裡查不到。
+
+        `state/step_result_match.json` 每輪覆寫，所以下一輪一跑完，「那天整輪
+        ✅ 成功、但步驟 2.5 其實掛了」就再也查不出來——2026-12-31 那次是翻 22 週的
+        log 才還原的。
+        """
+        self._run(monkeypatch, capsys, tmp_path,
+                  {'ok': False, 'consecutive_failures': 2,
+                   'reason': 'RuntimeError: ReadTimeout'},
+                  datetime(2026, 12, 31, 10, 12), '2026-12-31T10:00:06')
+        entry = self._history(tmp_path)
+        assert entry['status'] == 'success'          # 整輪仍然算成功（降級是刻意的）
+        assert entry['degraded_steps']['match'] == {
+            'reason': 'RuntimeError: ReadTimeout', 'consecutive_failures': 2}
+
+    def test_a_good_round_adds_no_noise_to_the_history(self, monkeypatch, capsys,
+                                                       tmp_path):
+        self._run(monkeypatch, capsys, tmp_path,
+                  {'ok': True, 'permits': 634, 'named': 512,
+                   'consecutive_failures': 0},
+                  datetime(2026, 12, 31, 10, 12), '2026-12-31T10:00:06')
+        # 這個 harness 裡步驟 1.5 確實沒寫結果，所以 inventory 會（正確地）留下
+        # 一筆；要驗的是成功的那一步**不會**被記成降級。
+        assert 'match' not in self._history(tmp_path).get('degraded_steps', {})
+
+    def test_a_round_that_wrote_nothing_is_kept_too(self, monkeypatch, capsys,
+                                                    tmp_path):
+        """沒寫下結果也是一種降級（步驟 2.5 可能連 begin_round 都沒走到）。"""
+        self._run(monkeypatch, capsys, tmp_path, None,
+                  datetime(2026, 12, 31, 10, 12), '2026-12-31T10:00:06')
+        # 兩步都沒寫（這個 harness 本來就沒給步驟 1.5 的結果），兩筆都要留著
+        assert self._history(tmp_path)['degraded_steps'] == {
+            'inventory': {'unwritten': True}, 'match': {'unwritten': True}}
+
 
 class TestTheProductionWiring:
     """單元測試過了不代表正式流程接上了（feedback_unit_test_call_site_gap）。
@@ -613,14 +799,60 @@ class TestTheProductionWiring:
 
     SHELL = pathlib.Path(__file__).resolve().parent.parent / 'run_weekly_sync.sh'
 
-    def test_the_snapshot_gets_the_round_boundary(self):
-        src = self.SHELL.read_text(encoding='utf-8')
-        snapshot_line = [l for l in src.splitlines()
-                         if 'steps.weekly_snapshot' in l and '--notify' in l]
-        assert len(snapshot_line) == 1
-        idx = src.splitlines().index(snapshot_line[0])
-        window = '\n'.join(src.splitlines()[max(0, idx - 2):idx + 1])
-        assert 'SYNC_RUN_STARTED' in window
+    def _snapshot_fragment(self):
+        """把快照那一行連同它的續行整段取出來。"""
+        lines = self.SHELL.read_text(encoding='utf-8').splitlines()
+        idx = [i for i, l in enumerate(lines)
+               if 'steps.weekly_snapshot' in l and '--notify' in l]
+        assert len(idx) == 1, f'找到 {len(idx)} 行快照呼叫'
+        start = idx[0]
+        while start > 0 and lines[start - 1].rstrip().endswith('\\'):
+            start -= 1
+        return '\n'.join(lines[start:idx[0] + 1])
+
+    def test_the_snapshot_really_receives_the_round_boundary(self, tmp_path):
+        """🔴 第一輪外部審查：原本這條只檢查附近幾行裡有沒有那個變數名
+
+        ——連一句提到它的註解都能滿足。現在**真的把那段 shell 跑起來**，用一個
+        假的 python3 把收到的環境變數寫出來，證明值真的傳進去了。
+        """
+        import subprocess
+        bin_dir = tmp_path / 'bin'
+        bin_dir.mkdir()
+        probe = tmp_path / 'probe.txt'
+        fake = bin_dir / 'python3'
+        fake.write_text('#!/bin/sh\nprintf "%s" "${SYNC_RUN_STARTED-未設定}" '
+                        '> "$PROBE"\n', encoding='utf-8')
+        fake.chmod(0o755)
+        env = {'PATH': f'{bin_dir}:{os.environ.get("PATH", "")}',
+               'RUN_STARTED_ISO': '2026-12-31T10:00:06',
+               'LOG_FILE': str(tmp_path / 'log.txt'),
+               'PROBE': str(probe)}
+        out = subprocess.run(['bash', '-c', self._snapshot_fragment()],
+                             env=env, cwd=str(tmp_path), capture_output=True,
+                             text=True, timeout=60)
+        assert out.returncode == 0, out.stderr
+        assert probe.read_text(encoding='utf-8') == '2026-12-31T10:00:06'
+
+    def test_a_comment_alone_would_not_satisfy_this_guard(self, tmp_path):
+        """反向對照：確認上面那條量得到差別，不是怎麼改都會過。"""
+        import subprocess
+        bin_dir = tmp_path / 'bin'
+        bin_dir.mkdir()
+        probe = tmp_path / 'probe.txt'
+        fake = bin_dir / 'python3'
+        fake.write_text('#!/bin/sh\nprintf "%s" "${SYNC_RUN_STARTED-未設定}" '
+                        '> "$PROBE"\n', encoding='utf-8')
+        fake.chmod(0o755)
+        stripped = ('# SYNC_RUN_STARTED 這一行只是註解\n'
+                    'python3 -m geobingan_sync.steps.weekly_snapshot --notify '
+                    '2>&1 | tee -a "$LOG_FILE" || true')
+        env = {'PATH': f'{bin_dir}:{os.environ.get("PATH", "")}',
+               'RUN_STARTED_ISO': '2026-12-31T10:00:06',
+               'LOG_FILE': str(tmp_path / 'log.txt'), 'PROBE': str(probe)}
+        subprocess.run(['bash', '-c', stripped], env=env, cwd=str(tmp_path),
+                       capture_output=True, text=True, timeout=60)
+        assert probe.read_text(encoding='utf-8') == '未設定'
 
     def test_the_global_export_still_happens_only_at_the_end(self):
         """0040號那本帳（Q-195）吃同一個環境變數，所以刻意不全域提早 export。"""

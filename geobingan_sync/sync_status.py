@@ -270,6 +270,28 @@ class SyncStatus:
         if error_message:
             history_entry["error"] = error_message
 
+        # 🔴 第一輪外部審查（Q-226）：**降級本身要留在歷史裡。**
+        # `state/step_result_*.json` 每輪覆寫，所以下一輪一跑完，「那天整輪 ✅
+        # 成功、但步驟 2.5 其實掛了」就再也查不出來——2026-12-31 那次是翻 22 週的
+        # log 才還原的。這裡只記成敗與原因，不動 `status` 也不進 `stats`：降級是
+        # 刻意的，整輪仍然算成功。同 `counts_unavailable` 的作法：留在歷史裡，
+        # 之後看趨勢時才知道那一格是什麼。
+        degraded = {}
+        for name, result, not_given in (
+                ('inventory', inventory, _INVENTORY_NOT_GIVEN),
+                ('match', match, _MATCH_NOT_GIVEN)):
+            if result is not_given:
+                continue              # 呼叫端沒提供這一步的結果：無從記錄
+            if result is None:
+                degraded[name] = {'unwritten': True}
+            elif isinstance(result, dict) and not result.get('ok'):
+                degraded[name] = {
+                    'reason': result.get('reason'),
+                    'consecutive_failures': result.get('consecutive_failures'),
+                }
+        if degraded:
+            history_entry["degraded_steps"] = degraded
+
         self.data["history"].append(history_entry)
 
         # 保留最近 100 筆歷史
