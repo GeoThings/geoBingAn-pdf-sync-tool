@@ -19,7 +19,7 @@ import json
 import os
 import pathlib
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -1756,7 +1756,13 @@ class TestTheDecemberThirtyFirstIncident:
     def test_all_four_outlets_now_speak(self, monkeypatch, reg_path, tmp_path):
         from geobingan_sync.steps import match_permits, weekly_snapshot
         monkeypatch.setattr(step_results, '_BASE', str(tmp_path))
-        monkeypatch.setenv('SYNC_RUN_STARTED', NOW.isoformat())
+        # 本輪起點要用**真實時鐘**往回推：這一支跑的是真正的 `main()`，結果檔的
+        # `generated_at` 是真時鐘寫的，而 `step_results.read()` 會把「本輪開始之前
+        # 寫的」當成不算數（那條規則是對的——沿用上一輪的檔會把舊數字報成今天的）。
+        # 寫死 10:16 等於帶了一個時區假設：CI 跑在 UTC，真時鐘是 04:37，比 10:16
+        # 早，整筆結果就被判定成「未取得」。本機 +08 看不到這件事。
+        monkeypatch.setenv('SYNC_RUN_STARTED',
+                           (datetime.now() - timedelta(minutes=5)).isoformat())
         _publish(reg_path, V1, permits=634, named=512)
         import geobingan_sync.city_config as cc
         monkeypatch.setattr(cc, 'get_cities_for_cli', lambda arg: [{'id': 'taipei'}])
