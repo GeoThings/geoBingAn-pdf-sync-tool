@@ -394,7 +394,13 @@ if [ $V2_SKIPPED -ne 0 ]; then
     echo "   寫下去會變成一份「今天的」快照卻是舊資料，趨勢會假報 +0" \
         | tee -a "$LOG_FILE"
 else
-    python3 -m geobingan_sync.steps.weekly_snapshot --notify 2>&1 | tee -a "$LOG_FILE" || true
+    # SYNC_RUN_STARTED 只注入這一行，不全域 export（Q-226）：快照要靠它判斷
+    # 「步驟 2.5 這一輪有沒有重建 registry」，否則趨勢那段會繼續把「資料沒更新」
+    # 印成「不變」。而全域 export 會連帶改到 sync_permits 的
+    # `sync_errors.record_error(run=...)`／`finalize_run(run=...)`——那是
+    # 114建字第0040號「連續 N 輪」那本帳（Q-195），不在這支的範圍。
+    SYNC_RUN_STARTED="${RUN_STARTED_ISO}" \
+        python3 -m geobingan_sync.steps.weekly_snapshot --notify 2>&1 | tee -a "$LOG_FILE" || true
 fi
 
 # 步驟 3: 生成建照監測追蹤報告

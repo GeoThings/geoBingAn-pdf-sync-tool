@@ -700,6 +700,104 @@ RETIRED_CHECKS = {
 }
 
 
+#: 步驟 2.5 自己數的「連續幾輪沒更新 registry」門檻（Q-226）。
+#:
+#: 門檻和步驟 1.5 取一樣的 2／3，理由也一樣：2026-12-31 那次是對方站台的一次抖動
+#: （`riskmap.today` 兩次 ReadTimeout），單輪就告警只會製造雜訊；真正要抓的是
+#: 「一直比對不成功、registry 停在舊日期而沒有人知道」。
+#:
+#: 🔴 為什麼需要這一項：在它之前，步驟 2.5 失敗**在任何地方都看不到**——
+#: `run_weekly_sync.sh:378–380` 只印一行 ⚠️ 就繼續，整輪仍記 `success`、
+#: `sync_status` 的 `errors` 是 `None`、健檢沒有這一項，連快照趨勢都還印
+#: 「名稱覆蓋：→ 不變」（那個「不變」是資料沒更新造成的假安心）。
+#: 2026-12-31 10:00 那輪就是這樣：registry 停在 12/29 10:14，而摘要是 ✅ 成功。
+MATCH_FAIL_WARN = 2
+MATCH_FAIL_ERROR = 3
+
+
+def _match_failure_streak(result_base=None, current_version=None):
+    """讀步驟 2.5 自己寫下的連續失敗輪數。回 `(輪數, 最近原因, 不可用的理由)`。
+
+    三條規則和 `_inventory_failure_streak` **刻意一字不差**（同一種帳、同一種坑）：
+
+    **檔案不存在 → 不出聲**：步驟 2.5 第一次跑完之前它本來就不存在，拿「檔案
+    不在」當失敗，新機器、新分支一上線就會紅。
+
+    **檔案在、但讀不出計數 → 要說出來**：那是安全網自己壞掉。不折成 0——
+    **未取得 ≠ 0**（本專案為這件事流血三次，見 `step_results` 檔頭）。
+
+    **計數記的版本和現在的 registry 對不上 → 不是證據，而且不必出聲**：那代表
+    registry 在這筆帳之後又被成功重建過，連續已經斷了，只是帳還沒補上——那是
+    好消息，不是故障。比的是 registry 自己的 `max(updated_at)`，不是兩個檔案的
+    寫入時間先後（牆鐘會因校時、時區、不同行程而互相矛盾）。
+    """
+    from geobingan_sync import step_results
+    path = step_results.path_for(step_results.MATCH, result_base)
+    if not os.path.exists(path):
+        return 0, None, None
+    data = step_results.read_carryover(step_results.MATCH, base=result_base)
+    fails = data.get('consecutive_failures') if isinstance(data, dict) else None
+    if not isinstance(fails, int) or isinstance(fails, bool) or fails < 0:
+        return 0, None, '結果檔讀不出連續失敗次數'
+    if data.get('registry_version') != current_version:
+        return 0, None, None
+    return fails, (data.get('reason') or '原因未記錄'), None
+
+
+def check_name_registry(registry_path=None, result_base=None):
+    """步驟 2.5（建案名稱交叉比對）有沒有真的更新 `state/permit_registry.json`。
+
+    registry 是**步驟 3 那份建照監測追蹤報告的名稱來源**
+    （`generate_permit_tracking_report.py:849`），也是快照裡「名稱覆蓋」「監測警戒」
+    兩個數字的來源（`weekly_snapshot.save_snapshot`）。它停住的時候報告不會壞掉、
+    只會悄悄沿用舊名稱——所以這一項要在它停住時出聲。
+
+    判準刻意**只有絕對的那一條**（產生端累加的連續失敗輪數），沒有「registry 幾天
+    沒更新」這種相對或絕對天數判準：步驟 2.5 在 v2 不可用時是**刻意跳過**的
+    （`run_weekly_sync.sh:372–374`，那輪記 `partial`），用天數判準會把那段正常的
+    停擺報成故障——而 v2 的狀態本來就由「同步狀態」那一項回答，兩盞燈不講同一件事。
+
+    **已知的殘餘缺口**（與步驟 1.5 同一型，刻意不在這支 PR 處理）：結果檔寫不出來
+    時這一條會失準——從頭到尾沒建立過就一直安靜；已經存在但後續每次都寫不進去，
+    則會一直沿用那個舊計數。那種情況下接手的是每一輪執行摘要裡的「比對: 未取得」。
+    """
+    from geobingan_sync import permit_registry
+    version = permit_registry.version(registry_path)
+    stats = permit_registry.stats(registry_path)
+    permits, named = stats.get('permits'), stats.get('named')
+
+    if version is None and permits in (None, 0):
+        return 'error', ('找不到或讀不到建案名稱 registry'
+                         f'（{registry_path or permit_registry.REGISTRY_FILE}）'
+                         '——步驟 3 的監測追蹤報告會拿不到建案名稱，'
+                         '請跑 python3 -m geobingan_sync.steps.match_permits')
+    if not isinstance(permits, int):
+        return 'error', ('建案名稱 registry 內容不可用（讀不出筆數）'
+                         '——步驟 3 的監測追蹤報告會拿不到建案名稱（未取得 ≠ 0）')
+
+    named_part = f'、其中 {named} 筆有名稱' if isinstance(named, int) else ''
+    if isinstance(version, str):
+        base = f'registry {version[:10]} 重建、{permits} 筆{named_part}'
+    else:
+        # 問不出版本＝絕對判準這段期間不作數，要講出來而不是靜靜地當作正常。
+        return 'warning', (f'registry {permits} 筆{named_part}，'
+                           '但問不出它的版本（entry 裡沒有可用的 updated_at）'
+                           '——「連續幾輪沒更新」這條判準在版本恢復可讀之前不作數')
+
+    fails, fail_reason, counter_problem = _match_failure_streak(
+        result_base, current_version=version)
+    if counter_problem:
+        return 'warning', f'{base}，但{counter_problem}——這條判準這一輪不作數'
+    if fails >= MATCH_FAIL_ERROR:
+        return 'error', (f'{base}，步驟 2.5 已連續 {fails} 輪沒更新 registry'
+                         f'（最近原因：{fail_reason}）'
+                         '——步驟 3 的報告與快照的「名稱覆蓋」正在拿舊資料')
+    if fails >= MATCH_FAIL_WARN:
+        return 'warning', (f'{base}，步驟 2.5 已連續 {fails} 輪沒更新 registry'
+                           f'（最近原因：{fail_reason}）')
+    return 'ok', base
+
+
 DEFAULT_CHECKS = [
     ('JWT Token', check_token),
     ('磁碟空間', check_disk),
@@ -707,6 +805,7 @@ DEFAULT_CHECKS = [
     ('排程 Job', check_launchd_jobs),
     ('清單新鮮度', check_list_freshness),
     ('雲端硬碟清單', check_pdf_inventory_freshness),
+    ('名稱比對', check_name_registry),
     ('來源資料夾', check_folder_deaths),
     ('未支援來源', check_unsupported_sources),
     ('同步錯誤', check_sync_errors),

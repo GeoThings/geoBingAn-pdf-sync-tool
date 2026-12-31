@@ -86,6 +86,37 @@ def format_inventory_line(inventory=_INVENTORY_NOT_GIVEN) -> str:
     return f'清單: ❌ 未更新（{reason}）{streak}'
 
 
+#: 和 `_INVENTORY_NOT_GIVEN` 同一個理由：沒傳與傳 None 是兩件不同的事。
+_MATCH_NOT_GIVEN = object()
+
+
+def format_match_line(match=_MATCH_NOT_GIVEN) -> str:
+    """執行摘要裡「比對」那一行（Q-226）。
+
+    為什麼摘要要有這一行：2026-12-31 10:00 那輪步驟 2.5 因 `riskmap.today` 兩次
+    ReadTimeout 失敗，摘要照樣只印「狀態: ✅ 成功」——2.5 刻意不拖垮整輪
+    （`run_weekly_sync.sh:378–380`），於是它的成敗在摘要裡**沒有任何欄位**，
+    要翻日誌第 1217 行才看得到。降級設計沒有錯，錯的是降級之後摘要跟著失聲，
+    和 2026-12-24 步驟 1.5 那次一模一樣（`pdf-sync/Z-1228-1`）。
+    """
+    if match is _MATCH_NOT_GIVEN:
+        return '比對: 未取得（呼叫端沒有提供步驟 2.5 的結果）'
+    if not isinstance(match, dict):
+        return '比對: 未取得（步驟 2.5 這輪沒有寫下結果，或本輪起點不明）'
+    if match.get('ok'):
+        permits = match.get('permits')
+        named = match.get('named')
+        if isinstance(permits, int) and isinstance(named, int):
+            return f'比對: ✅ registry {permits:,} 筆、{named:,} 筆有名稱'
+        if isinstance(permits, int):
+            return f'比對: ✅ registry {permits:,} 筆（有名稱筆數未取得）'
+        return '比對: ✅ 已更新（筆數未取得）'
+    reason = match.get('reason') or '原因未記錄'
+    fails = match.get('consecutive_failures')
+    streak = f'，連續 {fails} 輪' if isinstance(fails, int) and fails > 1 else ''
+    return f'比對: ❌ 未更新（{reason}）{streak}'
+
+
 class SyncStatus:
     """同步狀態追蹤器"""
 
@@ -162,7 +193,8 @@ class SyncStatus:
                 failed_uploads: Optional[int] = 0,
                 error_message: Optional[str] = None,
                 duration_seconds: Optional[int] = None,
-                inventory=_INVENTORY_NOT_GIVEN):
+                inventory=_INVENTORY_NOT_GIVEN,
+                match=_MATCH_NOT_GIVEN):
         """
         標記執行結束並記錄結果
 
@@ -175,6 +207,8 @@ class SyncStatus:
             duration_seconds: 執行秒數（可由 shell 傳入，否則從檔案計算）
             inventory: 步驟 1.5（雲端硬碟清單）本輪的結果 dict；None＝步驟沒寫下
                 結果。只進摘要那一行，不進 stats——它不是整輪的成敗
+            match: 步驟 2.5（建案名稱比對）本輪的結果 dict；None＝步驟沒寫下
+                結果。同樣只進摘要那一行，不進 stats
         """
         end_time = datetime.now()
 
@@ -256,6 +290,7 @@ class SyncStatus:
         print(f"上傳 PDF: {_n(uploaded_pdfs)}")
         print(f"上傳失敗: {_n(failed_uploads)}")
         print(format_inventory_line(inventory))
+        print(format_match_line(match))
         if unavailable:
             print(f"⚠️ 以下計數本輪未取得（結果檔缺失或非本輪）: {'、'.join(unavailable)}")
         print(f"執行時間: {duration_minutes:.1f} 分鐘")

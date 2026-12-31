@@ -80,6 +80,22 @@ def read_inventory(run_started: str = '', base: str = None):
     return data if isinstance(data, dict) else None
 
 
+def read_match(run_started: str = '', base: str = None):
+    """步驟 2.5 **這一輪**的結果；拿不到回 None（未取得）。
+
+    帶本輪邊界的理由與 `read_inventory` 一字不差：摘要講的是「這一輪」，沿用上一輪
+    那筆 ✅ 會把今天沒更新報成更新了；健檢要的是跨輪的連續失敗次數，所以那邊刻意
+    不帶邊界（見 `step_results.read_carryover`）。用錯方向兩邊都不會爆，只會靜靜地
+    給錯答案。
+    """
+    from geobingan_sync import step_results
+    not_before = step_results.parse_run_started(run_started)
+    if not_before is None:
+        return None
+    data = step_results.read(step_results.MATCH, not_before=not_before, base=base)
+    return data if isinstance(data, dict) else None
+
+
 def error_message_for(status: str, error_message: str):
     """failure 與 partial 都要留下原因。
 
@@ -100,6 +116,7 @@ def main():
         run_started=run_started,
         upload_skipped=os.environ.get('SYNC_UPLOAD_SKIPPED', ''))
     inventory = read_inventory(run_started=run_started)
+    match = read_match(run_started=run_started)
 
     # 記錄執行結果
     sync_status = SyncStatus()
@@ -110,7 +127,8 @@ def main():
         failed_uploads=failed_count,
         error_message=error_message_for(status, error_message),
         duration_seconds=duration_seconds,
-        inventory=inventory
+        inventory=inventory,
+        match=match
     )
 
     # 發送通知

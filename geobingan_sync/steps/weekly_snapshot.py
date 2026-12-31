@@ -71,6 +71,31 @@ MONTHLY_DROP_THRESHOLD = 0.3
 MONTHLY_MIN_BASELINE = 10
 
 
+def _registry_fresh_this_round():
+    """這一輪的步驟 2.5 有沒有真的重建 registry。回 True／False／None（不知道）。
+
+    為什麼快照要記這件事（Q-226）：快照裡的 `named_permits`、`api_matched`、
+    `alerts_confirmed` 三個數字**全部來自 registry**（步驟 2.5 寫的），其餘
+    `total_permits`／`total_pdfs`／`total_ai` 來自 mapping（步驟 1 寫的）。
+    2026-12-31 10:00 那輪步驟 2.5 失敗、registry 停在 12/29，於是趨勢那段印出
+    「名稱覆蓋：→ 不變」「監測警戒：→ 不變」——那個「不變」是**資料沒更新**造成
+    的，不是現實沒變。讀的人會當成一切正常，那比不印還糟。
+
+    `None`（不知道）維持原本的印法：直接跑 CLI 時沒有 `SYNC_RUN_STARTED`，
+    拿不到本輪邊界就不該猜，而新判準在步驟 2.5 用新版跑過一輪之前也本來就該
+    保持安靜（同 `_inventory_failure_streak` 的「檔案不存在 → 不出聲」）。
+    """
+    from geobingan_sync import step_results
+    not_before = step_results.parse_run_started(
+        os.environ.get('SYNC_RUN_STARTED', ''))
+    if not_before is None:
+        return None
+    data = step_results.read(step_results.MATCH, not_before=not_before)
+    if not isinstance(data, dict):
+        return None
+    return bool(data.get('ok'))
+
+
 def save_snapshot():
     """儲存本週快照"""
     with open(f'{STATE_DIR}/permit_system_mapping.json', 'r', encoding='utf-8') as f:
@@ -98,6 +123,9 @@ def save_snapshot():
         'named_permits': sum(1 for e in registry.values() if e.get('name')),
         'api_matched': sum(1 for e in registry.values() if e.get('api_match')),
         'alerts_confirmed': alerts_confirmed,
+        # 下面三個數字的資料源（registry）這一輪有沒有重建；None＝不知道。
+        # 趨勢那段靠它決定「不變」能不能講（Q-226）。
+        'registry_fresh': _registry_fresh_this_round(),
         'statuses': statuses,
         'permits': sorted(mapping.keys()),
     }
@@ -142,6 +170,7 @@ def compute_diff(current, previous):
         'ai_change': current['total_ai'] - previous['total_ai'],
         'named_change': current['named_permits'] - previous['named_permits'],
         'alerts_change': current['alerts_confirmed'] - previous['alerts_confirmed'],
+        'registry_fresh': current.get('registry_fresh'),
     }
     return diff
 
@@ -156,13 +185,21 @@ def format_diff(diff):
         if n < 0: return f'↓{abs(n)}'
         return '→ 不變'
 
+    # 來自 registry（步驟 2.5）的那兩行，在 registry 這輪沒重建時不可以說「不變」
+    # ——那個「不變」是資料沒更新造成的假安心（Q-226）。其餘三行來自 mapping
+    # （步驟 1），不受步驟 2.5 影響，照常印。
+    def registry_arrow(n):
+        if diff.get('registry_fresh') is False:
+            return '未更新（步驟 2.5 這輪沒重建 registry，數字沿用上一輪）'
+        return arrow(n)
+
     lines = [
         f"📊 趨勢分析（{diff['period']}）",
         f"  建案數：{arrow(diff['total_change'])}",
         f"  雲端報告：{arrow(diff['pdfs_change'])}",
         f"  AI 分析：{arrow(diff['ai_change'])}",
-        f"  名稱覆蓋：{arrow(diff['named_change'])}",
-        f"  監測警戒：{arrow(diff['alerts_change'])}",
+        f"  名稱覆蓋：{registry_arrow(diff['named_change'])}",
+        f"  監測警戒：{registry_arrow(diff['alerts_change'])}",
     ]
 
     if diff['new_permits']:

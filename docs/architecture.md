@@ -35,7 +35,7 @@
 
 | 時間 | LaunchAgent | 內容 |
 |------|-------------|------|
-| 每日 08:00 | `com.geothings.geobingan.healthcheck` | 巡檢（**項目以 `health_check.DEFAULT_CHECKS` 為準，不在這裡抄數量**）：JWT Token／磁碟空間／同步狀態／排程 Job（PR #53）／清單新鮮度／雲端硬碟清單（2026-12-14）／來源資料夾（PR #82）／未支援來源（PR #103）／同步錯誤／待送告警（PR #122）；異常經 alert_state 去重後貼 ClickUp，error 級 @（PR #79）；v2 不可用時，需要它憑證的項目回 `skip`＝不查（PR #127，見不變量 1.11） |
+| 每日 08:00 | `com.geothings.geobingan.healthcheck` | 巡檢（**項目以 `health_check.DEFAULT_CHECKS` 為準，不在這裡抄數量**）：JWT Token／磁碟空間／同步狀態／排程 Job（PR #53）／清單新鮮度／雲端硬碟清單（2026-12-14）／名稱比對（Q-226，2026-12-31）／來源資料夾（PR #82）／未支援來源（PR #103）／同步錯誤／待送告警（PR #122）；異常經 alert_state 去重後貼 ClickUp，error 級 @（PR #79）；v2 不可用時，需要它憑證的項目回 `skip`＝不查（PR #127，見不變量 1.11） |
 | 每日 08:20 | `com.geothings.geobingan.drainstuck` | 放行我方近 7 天卡住的 pending/failed（**先看 `.pause_upload`**、再探解析引擎健康、走 retry_parse 預留、上限 20；PR #91／#96） |
 | **週一至週五** 10:00 | `com.geothings.geobingan.weeklysync` | 完整流程（步驟 1-4）+ 週一加步驟 5 產 PDF |
 | 週五 17:00 | `com.geothings.geobingan.fridayreport` | 總結週報 PDF → ClickUp |
@@ -371,6 +371,8 @@ iCloud Drive `Desktop & Documents` 同步是 macOS 預設開啟的、會把 `~/D
 │   ├── list_fingerprint.py（政府清單指紋 + basis 遷移，PR #82/#105）
 │   ├── unsupported_sources.py（接不到的來源名單 + 定期重測，PR #103/#109）
 │   ├── step_results.py（步驟計數由產生端落檔，PR #104）
+│   ├── step_round.py（降級步驟的輪次帳本，步驟 1.5／2.5 共用，Q-226）
+│   ├── permit_registry.py（registry 的版本與筆數，只用標準庫，Q-226）
 │   ├── analyze_decline.py（被 weekly_snapshot import，故在 package 內）
 │   ├── source_adapters/             ← 非 Drive 來源讀取器（PR #107/#108）
 │   │   ├── base.py（SourceFile／逐跳 SSRF 守門／zip 解包限額）
@@ -404,6 +406,8 @@ iCloud Drive `Desktop & Documents` 同步是 macOS 預設開啟的、會把 `~/D
 | `list_fingerprint.py` | 政府清單指紋、basis 遷移、空集合保護、部分抽頁保護 | 39 + 12 cases |
 | `unsupported_sources.py` | 接不到的來源分類／彙總／定期重測／恢復偵測 | 120 cases |
 | `step_results.py` | 步驟計數落檔（unknown ≠ 0、跨輪邊界） | 47 cases |
+| `step_round.py` | 降級步驟的輪次帳本：`pending` 回頭認定（含 zombie）、版本兩邊都確定且不同才歸零、自稱成功但版本沒動時維持原值。**步驟 1.5 與 2.5 共用同一份**——這套規則是七輪外部審查打出來的，抄第二份一定會漂開（Q-226） | 共用於兩支步驟的測試 |
+| `permit_registry.py` | `permit_registry.json` 的版本（全部 entry 的 `max(updated_at)`）與筆數；**只用標準庫**，健檢才不必為了讀一個 JSON 相依 requests／google 用戶端／dotenv | 13 cases |
 | `source_adapters/base.py` | SourceFile 白名單、逐跳守門、zip 解包限額 | 62 cases |
 
 設計原則：這些模組不依賴 `credentials.json` 或任何外部服務（lazy init），可在 CI 或乾淨環境直接 import 和測試。
@@ -637,6 +641,13 @@ Shared Drive
 ```
 
 ### 步驟 2.5：match_permits.py（建案名稱交叉比對）
+
+這一步**刻意不拖垮整輪**：失敗時 `run_weekly_sync.sh:378–380` 沿用現有 registry 繼續。
+2026-12-31 10:00 那輪因 `riskmap.today` 兩次 ReadTimeout 失敗，於是 registry 停在 12/29，
+而摘要、`sync_status`、健檢、快照趨勢**四個出口一起失聲**（趨勢還印「名稱覆蓋：→ 不變」，
+那個「不變」是資料沒更新造成的假安心）。Q-226 之後：`main()` 進比對前先寫 `pending`、
+兩條出口各寫一筆 `state/step_result_match.json`，健檢多一項「名稱比對」，摘要多一行
+「比對:」，趨勢在 registry 沒重建時改印「未更新」。降級沒有錯，錯的是降級之後失聲。
 
 ```
 6 個資料來源交叉比對：
@@ -898,6 +909,7 @@ adapter 連的是外部文件指定的網址，與 link_resolver 同屬不可信
 | `unsupported_sources.json` | 接不到的來源名單（permit → url／host／family／note／first_seen／last_seen，加上定期重測的 `probe_verdict`／`probed_at`／`probe_recovered_at`）。頂層帶 `baseline_since`（判定「近期新增」的基準，不可用每筆的 first_seen）與 `first_run`。**probe 欄位只在 URL 未變時保留** | 每次 sync 重建 | 否 |
 | `bundle_fetches.json` | bundle 來源（Dropbox zip）的抓取時間戳，7 天間隔。只在真的抓完才寫；read-modify-write 由模組級 `threading.Lock` 保護 + 唯一暫存檔名（**process 內保護，非 flock**） | adapter 抓取成功時 | 否 |
 | `step_result_sync.json` / `step_result_upload.json` | 步驟計數由**產生端**落檔（synced／uploaded／failed／skipped 等），shell 不再從 log 文字 grep 回推。讀不到時回 `None` 而**不是 0**——「未取得」與「量到 0」必須分得開（119 輪 total_synced 都靜默顯示 0 就是這樣來的）。帶 run 起始時間做跨輪邊界 | 每個步驟結束 | 否 |
+| `step_result_match.json` | 步驟 2.5（建案名稱比對）的成敗與**連續失敗輪數**，規則與 `step_result_inventory.json` **同一份實作**（`step_round.RoundLedger`），差別只在版本錨點：這裡是 registry 全部 entry 的 `max(updated_at)`（記在 `registry_version`，確不確定記在 `version_known`），不是檔案 mtime——mtime 會因別的程式碰同一個檔、校時、備份還原而改變，那不是「有沒有重新比對過」的證據。健檢的「名稱比對」讀它（連 2 輪 ⚠️、連 3 輪 ❌，版本對不上就不採信）；摘要「比對:」那行讀本輪那筆；快照用它決定趨勢的「名稱覆蓋」「監測警戒」兩行能不能說「不變」 | 每輪兩次：進比對前一次（`pending`）、收尾一次 | 否 |
 | `step_result_inventory.json` | 步驟 1.5（雲端硬碟清單）的成敗與**連續失敗輪數**（`consecutive_failures`，**確認發布了不同版本才歸零**；自稱成功但版本沒動或讀不到時維持原值）。數的是「`last_scan` 沒有前進的輪次」，並把當下的清單版本記在 `inventory_scan`、那個值確不確定記在 `scan_known`（問不出版本時沿用前一筆並標成 `false`——`null` 不可以同時代表「確認沒有版本」和「問不出來」；**沒有基準的計數健檢不採信**，而且從沒有基準變成讀得到版本的那一刻，之前那段無法確認連續性的帳會丟掉）：兩邊都確定且不同時連續才歸零（掉帳大多自己癒合），健檢也只在版本相符時採信。進行中那筆還記著寫它的 `pid`，回頭認定失敗前要先確認那個行程真的終止了（含 zombie）。進掃描前先寫一筆 `pending: True`，行程被看門狗 SIGKILL 時由下一輪開頭回頭認定成失敗。健檢的絕對判準讀它（連 2 輪 ⚠️、連 3 輪 ❌）——相對判準比的是 `last_scan` 與 `last_run`，兩邊一起停就凍結，連假期間抓不到持續失敗。摘要那行讀的是**本輪**那筆（帶跨輪邊界），健檢讀的是跨輪累計（刻意不帶邊界） | 每輪兩次：進掃描前一次（`pending`）、收尾一次；被看門狗殺掉就只剩前面那次 | 否 |
 
 ### Weekly snapshots：local-only state（PR #45）
@@ -1228,6 +1240,7 @@ config.py (from .env)  →  環境變數  →  硬編碼預設值
 | `test_report_template.py` | report_template (HTML + CSV + XSS) | 11 | tempfile |
 | `test_csv_import.py` | sync_permits.load_csv_list | 8 | tempfile |
 | `test_resolve_list_pdf_candidates.py`／`test_download_pdf_list_fallback.py` | 清單動態解析、候選排序與去重、**內容驗證「配得出建照號→網址」**（PR #78；2026-12-30 抓錯文件事故） | 39 | monkeypatch ＋ `tests/pdf_fixtures.py` 造的最小真 PDF |
+| `test_match_step_result.py` | 步驟 2.5 的成敗落檔、版本三態、健檢「名稱比對」連 2／3 輪、摘要「比對:」那行、快照趨勢不准在資料沒更新時說「不變」，以及**正式流程真的接上了**（shell 把本輪起點注入快照）（Q-226） | 54 | tmp_path, monkeypatch, subprocess |
 | `test_alert_state.py`／`test_notify_mention.py`／`test_health_check_dedup.py` | 告警去重/升級、送達才落狀態、namespace 分離、mention payload（PR #79） | 23 | tmp_path |
 | `test_budget.py`／`test_check_parse_backlog.py`／`test_process_single_pdf_classification.py`／`test_upload_response_classification.py` | 預算守門（預留/退還/跨日/POST 前守門/8 子程序併發/重推與上傳共用日額度）、解析積壓與預算檢查、回應分類（PR #80） | 40+ | tmp_path, subprocess |
 | `test_list_parse_completeness.py` | 清單 PDF 部分抽頁：空白頁／拋例外都標成不完整（其餘頁照用）、指紋不覆寫基線也不報移除、沒有基線時 fail-closed、恢復不算變更、health_check 報 error、送通知不會讓告警靜默、production 接線把完整性傳到指紋 | 12 | tmp_path |
