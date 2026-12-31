@@ -171,6 +171,32 @@ class TestTheRegistryVersion:
         assert permit_registry.version(str(reg_path)) \
             is step_round.UNKNOWN_VERSION
 
+    def test_a_receipt_without_a_binding_is_not_trusted(self, reg_path):
+        """🔴 第五輪外部審查的第 2 項：**綁定不能是選配。**
+
+        原本寫成「有 digest 才驗」，於是少了這個欄位（或空字串、null、非字串）的
+        收據整個繞過檢查，拿到一個看起來有效的發布身分——正好是綁定要擋的那些
+        情況。
+        """
+        _publish(reg_path, V1)
+        rp = pathlib.Path(permit_registry.receipt_path(str(reg_path)))
+        for bad in (None, '', 0, [], {'a': 1}):
+            data = json.loads(rp.read_text(encoding='utf-8'))
+            if bad is None:
+                data.pop('registry_digest')
+            else:
+                data['registry_digest'] = bad
+            rp.write_text(json.dumps(data), encoding='utf-8')
+            assert permit_registry.version(str(reg_path)) \
+                is step_round.UNKNOWN_VERSION, f'{bad!r} 竟然被採信'
+
+    def test_an_unreadable_registry_cannot_certify_itself(self, reg_path):
+        """registry 讀不出來時 digest() 回 None，不可以和收據上的值「對上」。"""
+        _publish(reg_path, V1)
+        reg_path.write_text('{ 壞掉', encoding='utf-8')
+        assert permit_registry.version(str(reg_path)) \
+            is step_round.UNKNOWN_VERSION
+
     def test_a_restored_registry_with_a_newer_receipt_is_not_trusted(
             self, reg_path):
         """🔴 第四輪外部審查的第 3 項：還原舊 registry、留著新收據。
@@ -605,6 +631,73 @@ class TestAnErrorAfterTheRegistryWasPublished:
         assert health_check.check_name_registry(
             registry_path=str(reg_path), result_base=str(tmp_path))[0] == 'ok'
 
+    def test_an_unreadable_version_at_the_start_is_not_movement(
+            self, monkeypatch, reg_path, tmp_path):
+        """🔴 第五輪外部審查的第 1 項：**拿版本字串前後比對會自己騙自己。**
+
+        這一輪開頭收據和 registry 對不上（別的工具改到 registry、還沒重新發布），
+        所以版本讀到 UNKNOWN；`build_registry()` 在**還沒提交任何東西**之前就失敗，
+        而它失敗前把 registry 復原了，於是收尾時版本又讀得回原本那份收據——
+        `UNKNOWN != '1@…'` 在舊版會被算成「這個城市發布過了」，整輪記成「已全部
+        發布、只是之後出錯」：計數歸零、`republished=True`、日誌還印「已經全部更新
+        完」。這裡不替換 `registry_version`，直接做出那個真實狀態。
+        """
+        from geobingan_sync.steps import match_permits
+        import geobingan_sync.city_config as cc
+        monkeypatch.setattr(cc, 'get_cities_for_cli', lambda arg: [{'id': 'taipei'}])
+        monkeypatch.setattr(step_results, '_BASE', str(tmp_path))
+        v = _publish(reg_path, V1)
+        good = reg_path.read_bytes()
+        # 綁定壞掉 → 這一輪開頭版本問不出來
+        reg_path.write_text(json.dumps(_registry(V2, permits=9)),
+                            encoding='utf-8')
+        assert permit_registry.version(str(reg_path)) \
+            is step_round.UNKNOWN_VERSION
+
+        def restore_then_fail(city=None):
+            reg_path.write_bytes(good)        # 綁定恢復一致，但什麼都沒發布
+            raise RuntimeError('ReadTimeout')
+        monkeypatch.setattr(match_permits, 'build_registry', restore_then_fail)
+
+        assert match_permits.main([]) == 1
+        data = step_results.read_carryover(step_results.MATCH, base=str(tmp_path))
+        assert data['republished'] is False        # 舊版是 True
+        assert data['consecutive_failures'] == 1   # 舊版是 0
+        assert permit_registry.version(str(reg_path)) == v
+
+    def test_the_very_first_publication_counts(self, monkeypatch, reg_path,
+                                               tmp_path):
+        """第一次執行（還沒有任何收據）就發布完才出錯，也要算成已發布。
+
+        `sequence()` 把「收據不存在」回 `None` 的話，這一輪的發布會數不到——方向
+        和第四輪第 5 項同一種錯（對一份剛更新過的產物說「沒更新」）。
+        """
+        from geobingan_sync.steps import match_permits
+        import geobingan_sync.city_config as cc
+        monkeypatch.setattr(cc, 'get_cities_for_cli', lambda arg: [{'id': 'taipei'}])
+        monkeypatch.setattr(step_results, '_BASE', str(tmp_path))
+        assert permit_registry.sequence(str(reg_path)) == 0
+
+        def publish_then_fail(city=None):
+            _publish(reg_path, V2)
+            raise PermissionError('url_404.csv')
+        monkeypatch.setattr(match_permits, 'build_registry', publish_then_fail)
+        assert match_permits.main([]) == 1
+        data = step_results.read_carryover(step_results.MATCH, base=str(tmp_path))
+        assert data['republished'] is True
+        assert data['consecutive_failures'] == 0
+
+    def test_an_unreadable_receipt_is_not_counted_as_zero(self, monkeypatch,
+                                                          reg_path, tmp_path):
+        """反向對照：收據在、但讀不出來時不可以當成 0。
+
+        當成 0 的話，之後讀到的序號會被整碗算成「這一輪發的」。
+        """
+        _publish(reg_path, V1)
+        rp = pathlib.Path(permit_registry.receipt_path(str(reg_path)))
+        rp.write_text('{ 壞掉', encoding='utf-8')
+        assert permit_registry.sequence(str(reg_path)) is None
+
     def test_a_city_that_failed_before_publishing_still_counts(
             self, monkeypatch, reg_path, tmp_path):
         """反向對照：拋例外之前沒發布過的，照樣要算進去。"""
@@ -1013,6 +1106,37 @@ class TestTheHealthCheckLamp:
         assert out.returncode == 0, out.stderr
         assert out.stdout.strip() == 'none', f'多載了：{out.stdout.strip()}'
 
+    def test_the_lamp_as_health_check_actually_calls_it(self, tmp_path):
+        """🔴 第五輪外部審查的第 4 項：上一支只匯入 `permit_registry`。
+
+        判準現在還經過 `match_ledger`，而「讓 `check_name_registry()` 去 import
+        `match_permits`」這種退步它也照樣是綠的。這一支在另一個行程裡**實際呼叫
+        健檢那個函式**，再看載進來什麼。
+
+        `dotenv` 不列入：那是 `health_check.py:26` 自己為了讀 `.env`（Token 判準
+        要用）載的，**在這支改動之前就在了**；這裡要擋的是判準這條路**另外**拖進
+        來的重相依。上面那支已經證明 `permit_registry` 不碰它，`match_ledger`
+        同樣不碰（兩者都只用標準庫）。
+        """
+        import subprocess
+        root = pathlib.Path(__file__).resolve().parent.parent
+        reg = tmp_path / 'permit_registry.json'
+        reg.write_text(json.dumps(_registry(V1, permits=2, named=1)),
+                       encoding='utf-8')
+        probe = (
+            'import sys, json; import health_check as h; '
+            f'print(h.check_name_registry(registry_path={str(reg)!r}, '
+            f'result_base={str(tmp_path)!r})[0]); '
+            "print(','.join(n for n in ('requests', 'googleapiclient', "
+            "'google.oauth2', 'geobingan_sync.steps.match_permits') "
+            "if n in sys.modules) or 'none')")
+        out = subprocess.run([sys.executable, '-c', probe], cwd=str(root),
+                             capture_output=True, text=True, timeout=60)
+        assert out.returncode == 0, out.stderr
+        status, loaded = out.stdout.strip().splitlines()[:2]
+        assert status in ('ok', 'warning', 'error')   # 真的跑到了
+        assert loaded == 'none', f'健檢這條路多載了：{loaded}'
+
     def test_the_control_match_permits_really_does_pull_them_in(self):
         """反向對照：確認上面那支量得到東西，不是因為探針失效才回 none。"""
         import subprocess
@@ -1109,20 +1233,41 @@ class TestTheTrendMustNotSayUnchangedWhenItIsStale:
         assert '雲端報告：↑21' in out
         assert '建案數：→ 不變' in out
 
-    def test_the_snapshot_records_the_state(self, monkeypatch, tmp_path):
+    def test_the_snapshot_records_the_state(self, monkeypatch, tmp_path,
+                                            reg_path):
         from geobingan_sync.steps import weekly_snapshot
         monkeypatch.setattr(step_results, '_BASE', str(tmp_path))
         monkeypatch.setenv('SYNC_RUN_STARTED', NOW.isoformat())
-        _write_result(tmp_path, ok=False, consecutive_failures=1)
+        v = _publish(reg_path, V1)
+        _write_result(tmp_path, ok=False, consecutive_failures=1,
+                      registry_version=v)
         assert weekly_snapshot._registry_fresh_this_round() is False
         # 讀的是帳本記下的 republished，不是 ok——「自稱成功但確認不到發布」
         # 的那一輪，兩者會不一樣（🔴 第三輪外部審查的第 2 項）。
         _write_result(tmp_path, ok=True, consecutive_failures=2,
-                      republished=False)
+                      republished=False, registry_version=v)
         assert weekly_snapshot._registry_fresh_this_round() is False
         _write_result(tmp_path, ok=True, consecutive_failures=0,
-                      republished=True)
+                      republished=True, registry_version=v)
         assert weekly_snapshot._registry_fresh_this_round() is True
+
+    def test_a_registry_changed_after_the_step_is_not_fresh(self, monkeypatch,
+                                                            tmp_path, reg_path):
+        """🔴 第五輪外部審查的第 3 項：**發布過 ≠ 現在這份就是它發布的那一版。**
+
+        步驟 2.5 收尾之後、快照跑之前被還原或被別的工具改掉，`republished` 仍然
+        是 True，而這份快照量到的已經不是它認證的那份資料了。
+        """
+        from geobingan_sync.steps import weekly_snapshot
+        monkeypatch.setattr(step_results, '_BASE', str(tmp_path))
+        monkeypatch.setenv('SYNC_RUN_STARTED', NOW.isoformat())
+        v = _publish(reg_path, V1)
+        _write_result(tmp_path, ok=True, consecutive_failures=0,
+                      republished=True, registry_version=v)
+        assert weekly_snapshot._registry_fresh_this_round() is True
+        reg_path.write_text(json.dumps(_registry(V2, permits=9)),
+                            encoding='utf-8')     # 收據沒跟著動 → 綁定壞掉
+        assert weekly_snapshot._registry_fresh_this_round() == 'superseded'
 
     def test_a_result_from_a_previous_round_is_not_this_round(self, monkeypatch,
                                                               tmp_path):
@@ -1292,10 +1437,10 @@ class TestTheSnapshotFileItself:
     def test_the_saved_snapshot_records_the_freshness(self, snap_env,
                                                       monkeypatch, tmp_path):
         w, state = snap_env
-        _publish(state / 'permit_registry.json', V1)
+        v = _publish(state / 'permit_registry.json', V1)
         monkeypatch.setenv('SYNC_RUN_STARTED', NOW.isoformat())
         _write_result(tmp_path, ok=False, consecutive_failures=1,
-                      republished=False)
+                      republished=False, registry_version=v)
         snap = w.save_snapshot()
         on_disk = json.loads((pathlib.Path(w.SNAPSHOT_DIR) /
                               f'{snap["date"]}.json').read_text(encoding='utf-8'))
@@ -1307,10 +1452,10 @@ class TestTheSnapshotFileItself:
                                                            tmp_path):
         """🔴 第三輪外部審查的第 6 項：週五下午那支會把早上的狀態覆寫成「不知道」。"""
         w, state = snap_env
-        _publish(state / 'permit_registry.json', V1)
+        v = _publish(state / 'permit_registry.json', V1)
         monkeypatch.setenv('SYNC_RUN_STARTED', NOW.isoformat())
         _write_result(tmp_path, ok=False, consecutive_failures=1,
-                      republished=False)
+                      republished=False, registry_version=v)
         w.save_snapshot()                      # 早上那一次（有本輪起點）
         monkeypatch.delenv('SYNC_RUN_STARTED', raising=False)   # 下午那一次沒有
 
@@ -1329,10 +1474,10 @@ class TestTheSnapshotFileItself:
         """
         w, state = snap_env
         reg = state / 'permit_registry.json'
-        _publish(reg, V1)
+        v = _publish(reg, V1)
         monkeypatch.setenv('SYNC_RUN_STARTED', NOW.isoformat())
         _write_result(tmp_path, ok=True, consecutive_failures=0,
-                      republished=True)
+                      republished=True, registry_version=v)
         saved = w.save_snapshot()
         assert saved['registry_fresh'] is True
         assert isinstance(saved['registry_version'], str)

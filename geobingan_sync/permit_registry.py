@@ -144,11 +144,38 @@ def version(path: str = None):
     # 「沒有發布過」也不是「發布過」——回 UNKNOWN，讓判準在它恢復一致之前不作數
     # （🔴 第四輪外部審查的第 3 項）。還原舊 registry、複製別處的收據，以及別的
     # 工具改到 registry，都會落在這裡。
+    # 🔴 第五輪外部審查的第 2 項：**綁定不能是選配。**原本寫成「有 digest 才
+    # 驗」，於是少了這個欄位、欄位是空字串或不是字串的收據會整個繞過檢查，拿到
+    # 一個看起來有效的發布身分——正好是綁定要擋的那些情況（還原舊 registry、
+    # 複製別處的收據、別的工具改到 registry）。沒有可驗的綁定就不是可用的證據。
     stamped = data.get('registry_digest')
-    if isinstance(stamped, str) and stamped:
-        if digest(path) != stamped:
-            return UNKNOWN_VERSION
+    if not isinstance(stamped, str) or not stamped:
+        return UNKNOWN_VERSION        # 收據沒有綁定 → 不可信
+    if digest(path) != stamped:       # registry 讀不出來時 digest() 回 None
+        return UNKNOWN_VERSION
     return f'{seq}@{at.strip()}'
+
+
+def sequence(path: str = None):
+    """收據的 `seq`（發布序號）或 `None`。
+
+    **只用來數「這一輪發布了幾次」**：序號是由發布的人自己累加的，所以兩個時間點
+    的差就是這段期間的發布次數，不受「版本字串當下可不可信」影響（🔴 第五輪外部
+    審查的第 1 項——拿版本字串前後比對會把「UNKNOWN → 原本那份收據」誤判成發布）。
+
+    三態要分開：**收據還不存在回 `0`**（還沒發布過；第一次執行就是這樣，回
+    `None` 的話那一輪的發布會數不到——方向和第四輪第 5 項同一種錯），**收據在但
+    讀不出來回 `None`**（問不出來，不可以當成 0 而把後來的序號整碗算成這輪發的）。
+    """
+    data, state = _load(receipt_path(path))
+    if state == 'absent':
+        return 0          # 還沒有收據＝還沒發布過；序號從 1 起算，所以 0 安全
+    if state != 'ok':
+        return None       # 收據在、但讀不出來 → 問不出來，不可以當成 0
+    seq = data.get('seq')
+    if not isinstance(seq, int) or isinstance(seq, bool):
+        return None
+    return seq
 
 
 def last_rebuilt(path: str = None, now=None):

@@ -1253,24 +1253,26 @@ def main(argv=None) -> int:
     cities = get_cities_for_cli(args.city)
 
     carried = begin_round().get('consecutive_failures')
-    published = 0                     # 已經確認發布過的城市數
-    before = registry_version()
+    # 這一輪發布了幾次＝收據序號前進了多少。**不拿版本字串前後比對**：版本在
+    # 「收據和 registry 對不上」時是 UNKNOWN，而 `UNKNOWN != '7@…'` 會把「開頭讀到
+    # UNKNOWN、拋例外之後讀回原本那份收據」誤判成發布過（🔴 第五輪第 1 項）。
+    seq0 = permit_registry.sequence()
+    done_cities = 0
     try:
         for city in cities:
-            before = registry_version()
             build_registry(city=city)
-            published += 1
+            done_cities += 1
     except Exception as e:                                          # noqa: BLE001
         # traceback 留著（步驟 1.5 那邊刻意不留）：那一步只包一個
         # `scan_and_save()`，型別＋訊息就足以定位；`build_registry()` 是三百多行、
         # 打三個外部來源的流程，少了 frame 就只知道「逾時」卻不知道逾時在哪一段。
         # 走 stderr，所以它不會混進 stdout 的結論行，但仍會進 log（shell 是 2>&1）。
-        # 拋例外的那個城市，在拋之前有沒有已經發布過？（registry 與收據都已原子
-        # 換上，之後寫 URL 404 CSV 才失敗，就會落在這裡。）
-        after = registry_version()
-        if isinstance(after, str) and after != before:
-            published += 1
-        published_all = published == len(cities)
+        # 拋例外之前發布過幾次？（registry 與收據都已原子換上、之後寫 URL 404
+        # CSV 才失敗，就會落在這裡。）序號兩端都要讀得到才算數。
+        seq1 = permit_registry.sequence()
+        published = (seq1 - seq0) if isinstance(seq0, int) \
+            and isinstance(seq1, int) else 0
+        published_all = published >= len(cities)
         traceback.print_exc()
         fail = record_result(False, reason=f'{type(e).__name__}: {e}',
                              began_with=carried, published_all=published_all)

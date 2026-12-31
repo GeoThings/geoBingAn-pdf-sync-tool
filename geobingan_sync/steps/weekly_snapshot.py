@@ -110,7 +110,15 @@ def _registry_fresh_this_round():
     # 一次。只看 `ok` 的話，一次「自稱成功、但確認不到重新發布」的輪次會讓帳本
     # 維持連續失敗、快照卻說這輪是新的——兩個出口互相矛盾。
     # （`step_result_match.json` 是這支 PR 才有的檔，沒有舊版相容問題。）
-    return bool(data.get('republished'))
+    if not data.get('republished'):
+        return False
+    # 發布過了——但**現在這份 registry 還是它發布的那一版嗎**？步驟 2.5 收尾之後、
+    # 快照跑之前被還原或被別的工具改掉，`republished` 仍然是 True，而這份快照量
+    # 到的已經不是它認證的那份資料了（🔴 第五輪外部審查的第 3 項）。
+    now_v, was = _registry_version(), data.get('registry_version')
+    if not isinstance(now_v, str) or not isinstance(was, str) or now_v != was:
+        return 'superseded'
+    return True
 
 
 def _registry_version():
@@ -188,7 +196,11 @@ def snapshot_for_report():
                 # `registry_fresh` 不能拿來背書現在的資料（🔴 第四輪第 8 項）。
                 now_v = _registry_version()
                 was = data.get('registry_version')
-                if was != now_v:
+                # 兩端都要是**真的身分**才算對得上：`None == None`（兩次都問不出
+                # 版本）不是「同一版」（🔴 第五輪外部審查的第 3 項）。
+                if data.get('registry_fresh') is True and not (
+                        isinstance(now_v, str) and isinstance(was, str)
+                        and now_v == was):
                     data = dict(data, registry_fresh='superseded')
                     print(f"⚠️  今天的快照量的是另一版 registry（{was} → {now_v}）"
                           f"——趨勢與警戒數字會標成「未取得」")
